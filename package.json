@@ -1,0 +1,17 @@
+{
+  "name": "skyfield",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Skyfield — an endless procedural field above the clouds. Walk, glide and fly in the browser.",
+  "license": "MIT",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/*.test.mjs",
+    "test:browser": "python3 test/browser_smoke.py",
+    "test:browser:software": "python3 test/browser_smoke.py --software"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
