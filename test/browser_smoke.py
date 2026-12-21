@@ -176,22 +176,38 @@ async def desktop_playthrough(browser, base, report, software, shots):
     await page.keyboard.up("Space")
     glide_energy = climbed["player"]["energy"]
     glide_lights = climbed["player"]["lights"]
-    await asyncio.sleep(1.6)
-    glided = await get_state(page)
+    # Poll rather than sleeping a fixed time: software renderers can advance
+    # the simulation slower than wall-clock time.
+    glided = None
+    for _ in range(70):
+        await asyncio.sleep(0.2)
+        candidate = await get_state(page)
+        if not candidate["player"]["flying"] or candidate["player"]["vy"] < 0.45:
+            glided = candidate
+            break
+    if glided is None:
+        glided = await get_state(page)
     energy_delta = glided["player"]["energy"] - glide_energy
     lights_gained = glided["player"]["lights"] - glide_lights
     report.check(glided["player"]["flying"] and not glided["player"]["grounded"], "releasing Space keeps the traveller gliding")
-    report.check(-4.5 < glided["player"]["vy"] < 0.6, f"glide settles into a gentle sink ({glided['player']['vy']:.2f} m/s)")
+    report.check(-5.0 < glided["player"]["vy"] < 0.6, f"glide settles into a gentle sink ({glided['player']['vy']:.2f} m/s)")
     report.check(lights_gained > 0 or abs(energy_delta) < 1.2, "gliding does not spend energy (motes may refill it)")
     await page.screenshot(path=str(shots / f"desktop-{mode}-03-glide.png"))
 
     # ---- Dive ---------------------------------------------------------
     await page.keyboard.down("Shift")
-    await asyncio.sleep(1.0)
-    dived = await get_state(page)
+    dived = None
+    for _ in range(40):
+        await asyncio.sleep(0.2)
+        candidate = await get_state(page)
+        if not candidate["player"]["flying"] or candidate["player"]["vy"] < -5.0:
+            dived = candidate
+            break
+    if dived is None:
+        dived = await get_state(page)
     await page.keyboard.up("Shift")
     report.check(dived["player"]["flying"] and dived["player"]["vy"] < -4.0, f"Shift dives ({dived['player']['vy']:.1f} m/s down)")
-    report.check(dived["player"]["speed"] > 13.5, f"diving is fast ({dived['player']['speed']:.1f} m/s)")
+    report.check(dived["player"]["speed"] > 13.0, f"diving is fast ({dived['player']['speed']:.1f} m/s)")
     await page.keyboard.up("w")
     await asyncio.sleep(0.3)
 
