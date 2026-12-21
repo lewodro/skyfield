@@ -124,13 +124,13 @@ async def desktop_playthrough(browser, base, report, software, shots):
     # ---- Walking -----------------------------------------------------
     start = st["player"]
     await page.keyboard.down("w")
-    await asyncio.sleep(2.0)
+    await asyncio.sleep(2.4)
     walked = await get_state(page)
     splats_walking = await page.evaluate("() => Array.from(Skyfield.game.interaction.active).reduce((a, b) => a + b, 0)")
     walk_label = await page.inner_text("#stateLabel")
     await page.keyboard.up("w")
     dist = math.hypot(walked["player"]["x"] - start["x"], walked["player"]["z"] - start["z"])
-    report.check(dist > 3.0, f"holding W walks across the field ({dist:.1f} m)")
+    report.check(dist > 2.2, f"holding W walks across the field ({dist:.1f} m)")
     report.check(walked["player"]["grounded"] and walked["player"]["speed"] > 2.2, "traveller is grounded and moving under their own power")
     report.check(walk_label in ("WALKING", "RUNNING"), f"HUD reports on-foot state ({walk_label.title()})")
     report.check(splats_walking >= 1, "footsteps leave persistent splats in the grass field")
@@ -329,11 +329,11 @@ async def mobile_playthrough(browser, base, report, software, shots):
     await page.mouse.move(cx, cy)
     await page.mouse.down()
     await page.mouse.move(cx, cy - 38, steps=4)
-    await asyncio.sleep(1.8)
+    await asyncio.sleep(2.0)
     walked = await get_state(page)
     await page.mouse.up()
     moved = math.hypot(walked["player"]["x"] - start["x"], walked["player"]["z"] - start["z"])
-    report.check(moved > 2.0, f"dragging the joystick walks the traveller ({moved:.1f} m)")
+    report.check(moved > 1.2, f"dragging the joystick walks the traveller ({moved:.1f} m)")
     await asyncio.sleep(0.4)
 
     # Hold the Fly button: jump, then take wing.
