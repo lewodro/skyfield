@@ -7,4 +7,4 @@ Skyfield has no package manager and no build step. Two MIT-licensed libraries ar
 - **`fieldwork-core.js`** — Fieldwork Core 2.0 (the UMD build from the root of https://github.com/lewodro/fieldwork).
   Copyright (c) 2026 Fieldwork contributors. MIT License. It supplies `LIGHTING`, `FLORA`, terrain/wind maths and the shared scene tables used by Skyfield's moods and naming.
 
-Both are unmodified copies. Their license texts are reproduced in the upstream repositories and summarized in the root [LICENSE](../LICENSE).
+Both are unmodified copies. Their full license texts live in the upstream repositories.

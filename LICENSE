@@ -19,7 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-Third-party components keep their own MIT licenses:
-- three.js r170, Copyright 2010-2024 Three.js Authors (vendor/three.module.min.js)
-- Fieldwork Core 2.0, Copyright (c) 2026 Fieldwork contributors (vendor/fieldwork-core.js)
