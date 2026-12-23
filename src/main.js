@@ -25,12 +25,13 @@ try {
   window.Skyfield = {
     getState: () => game.getState(),
     begin: () => game.begin(),
-    setMood: (key) => game.setMood(key),
+    setMood: (key, instant = false) => game.setMood(key, instant),
     setQuality: (key) => game.setQuality(key, false),
     setSetting: (key, value) => game.setSetting(key, value),
     teleport: (x, z, options) => game.teleport(x, z, options),
     launch: (height) => game.launch(height),
     sing: () => game._sing(),
+    lightning: (options) => game.triggerLightning(options),
     photo: (on) => game.togglePhoto(on),
     newJourney: () => game.newJourney(),
     game

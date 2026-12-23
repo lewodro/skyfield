@@ -16,6 +16,7 @@ import { Player, PLAYER } from './player.js';
 import { createAvatar } from './avatar.js';
 import { CameraRig } from './camera.js';
 import { MoteField, Bursts, PollenField } from './motes.js';
+import { createWeather } from './weather.js';
 import { InteractionField, INTERACTION_DEFAULTS } from './interaction.js';
 import { QUALITY, QUALITY_ORDER, pickInitialQuality } from './quality.js';
 import { Input } from './input.js';
@@ -92,6 +93,8 @@ export class Game {
     this._fpsFrames = 0;
     this._fpsAccum = 0;
     this._lowFpsStreak = 0;
+    this._highFpsStreak = 0;
+    this._lightningTimer = 3.2 + Math.random() * 3.2;
     this.renderScale = 1;
     this.pixelRatio = 1;
     this.cssWidth = 0;
@@ -135,6 +138,10 @@ export class Game {
     if (params.has('wind')) {
       const w = Number(params.get('wind'));
       if (Number.isFinite(w)) this.settings.wind = Math.min(2, Math.max(0, w));
+    }
+    if (params.has('music')) {
+      const m = Number(params.get('music'));
+      if (Number.isFinite(m)) this.settings.music = Math.min(1, Math.max(0, m));
     }
 
     const urlMood = params.get('mood');
@@ -267,6 +274,10 @@ export class Game {
     this.motes.setRadius(this.quality.motesRadius);
     this.bursts = new Bursts(this.scene, shared);
     this.pollen = new PollenField(this.scene, shared);
+    this.weather = createWeather(this.scene, this.terrain, shared, {
+      onThunder: (intensity, delay) => this.audio.thunder(intensity, delay)
+    });
+    this.weather.setQuality(this.qualityKey);
     this.avatar = createAvatar(this.scene, shared);
     this.rig = new CameraRig(this.camera, this.terrain);
     this.rig.baseFov = this.settings.fov;
@@ -281,6 +292,8 @@ export class Game {
     this.audio = new AudioEngine();
     this.audio.muted = this.muted;
     this.audio.setWind(this.settings.wind);
+    this.audio.setMusicVolume(this.settings.music);
+    this.audio.setMood(this.moodKey);
 
     this.input = new Input({
       canvas,
@@ -392,11 +405,17 @@ export class Game {
     sun.color.setRGB(display.sunColor[0], display.sunColor[1], display.sunColor[2]);
     sun.intensity = display.sunIntensity * 0.92;
     this.world.grassMaterials.common.uWindStrength.value = display.wind;
+    if (this.audio) this.audio.setMood(this.toMood.key);
   }
 
   setMood(key, instant = false) {
     if (!MOODS[key]) return;
     if (key === this.moodKey) {
+      if (instant && this.moodT < 1) {
+        this.fromMood = MOODS[key];
+        this.toMood = MOODS[key];
+        this.moodT = 1;
+      }
       this.ui.setMood(key);
       return;
     }
@@ -432,6 +451,7 @@ export class Game {
     this.motes.setRadius(this.quality.motesRadius);
     this.sky.setClouds(this.quality.clouds);
     this.sky.setDetail(key !== 'minimal');
+    this.weather.setQuality(key);
     this.ui.setQuality(key);
     this.resize(true);
     this._markSettingsDirty();
@@ -463,6 +483,9 @@ export class Game {
       case 'fov':
         this.rig.baseFov = v;
         break;
+      case 'music':
+        this.audio.setMusicVolume(v);
+        break;
       default:
         break;
     }
@@ -485,7 +508,7 @@ export class Game {
     this.audio.setMuted(this.muted);
     this.ui.setMuted(this.muted);
     this._markSettingsDirty();
-    this.ui.toast(this.muted ? 'Sound off' : 'Sound on', this.muted ? 'The hills fall quiet' : 'Wind and chimes return', 1500);
+    this.ui.toast(this.muted ? 'Sound off' : 'Sound on', this.muted ? 'The hills fall quiet' : 'Wind, piano and chimes return', 1500);
   }
 
   newJourney() {
@@ -754,10 +777,26 @@ export class Game {
   }
 
   _adaptQuality() {
-    if (this.fps < 24) this._lowFpsStreak++;
-    else this._lowFpsStreak = 0;
+    // Lower resolution in small steps when frames drop, then climb back
+    // toward native resolution after a few seconds of smooth running.
+    if (this.fps < 24) {
+      this._lowFpsStreak++;
+      this._highFpsStreak = 0;
+    } else if (this.fps > 55 && this.renderScale < 0.999) {
+      this._highFpsStreak++;
+      this._lowFpsStreak = 0;
+    } else {
+      this._lowFpsStreak = 0;
+      if (this.fps <= 55) this._highFpsStreak = 0;
+    }
     if (this._lowFpsStreak >= 3 && this.renderScale > 0.62) {
-      this.renderScale = Math.max(0.62, this.renderScale * 0.84);
+      this.renderScale = Math.max(0.62, this.renderScale * 0.82);
+      this._lowFpsStreak = 0;
+      this._highFpsStreak = 0;
+      this.resize(true);
+    } else if (this._highFpsStreak >= 6 && this.renderScale < 0.999) {
+      this.renderScale = Math.min(1, this.renderScale * 1.08);
+      this._highFpsStreak = 0;
       this._lowFpsStreak = 0;
       this.resize(true);
     }
@@ -765,6 +804,24 @@ export class Game {
 
   _onKeyPhoto(ctrl) {
     if (ctrl.escape && this.ui.photo) this.togglePhoto(false);
+  }
+
+  _updateLightning(dt) {
+    const storm = this.moodNow && this.moodNow.lightning ? this.moodNow.lightning : 0;
+    if (storm > 0.5) {
+      this._lightningTimer -= dt;
+      if (this._lightningTimer <= 0) {
+        this.triggerLightning();
+        this._lightningTimer = 4.5 + Math.random() * 6.5;
+      }
+    } else if (this._lightningTimer < 2.2) {
+      this._lightningTimer = 2.2 + Math.random() * 2.6;
+    }
+  }
+
+  triggerLightning(options = {}) {
+    if (!this.weather) return null;
+    return this.weather.strike(this.cameraAbs, this.camera, options);
   }
 
   _playTick(dt) {
@@ -799,13 +856,14 @@ export class Game {
     this._emitMovementSplats(dt);
     this._rebaseIfNeeded();
     this._updateMoodVisuals(dt);
+    this._updateLightning(dt);
 
     this.world.update(p.x, p.z, Math.min(8, 3.5 + p.speed * 0.22));
     this._sceneTick(dt);
     this._collectMotes();
     this._updateLights();
 
-    this.audio.update({ wind: this._rawMoodWind, speed: p.speed, flying: p.flying, time: this.time });
+    this.audio.update({ wind: this._rawMoodWind, speed: p.speed, flying: p.flying, time: this.time, rain: this.moodNow.rain || 0 });
 
     this._hudTimer += dt;
     if (this._hudTimer >= 0.09) {
@@ -853,6 +911,12 @@ export class Game {
     this.bursts.update(dt, pointScale * 0.7);
     this.pollen.update(this.cameraAbs.x, this.cameraAbs.y - 1.5, this.cameraAbs.z, this.post.height / 900);
     this.sky.update(this.camera);
+    this.weather.update(dt, this.camera, this.cameraAbs, p, this.moodNow, this.time, this.post.height);
+    const flash = this.weather.flash;
+    if (flash > 0.001) {
+      this.hemi.intensity += flash * 1.0;
+      this.sun.intensity += flash * 1.5;
+    }
   }
 
   _updateLights() {
@@ -876,7 +940,8 @@ export class Game {
       vignette: this.ui.photo ? 0.58 : 0.42,
       saturation: this.moodNow.saturation,
       grain: 0.016,
-      threshold: 0.72
+      threshold: 0.72,
+      flash: this.weather ? this.weather.flash : 0
     });
   }
 
@@ -1019,6 +1084,20 @@ export class Game {
       settingsOpen: this.ui ? this.ui.settingsOpen : false,
       muted: this.muted,
       touchUI: this._touchUI,
+      renderScale: Number(this.renderScale.toFixed(3)),
+      audio: this.audio ? this.audio.stats : null,
+      weather: this.weather ? {
+        rain: Number((this.moodNow.rain || 0).toFixed(3)),
+        fireflies: Number((this.moodNow.fireflies || 0).toFixed(3)),
+        lightning: Number((this.moodNow.lightning || 0).toFixed(3)),
+        flash: Number(this.weather.flash.toFixed(3)),
+        strikes: this.weather.strikes,
+        rainVisible: this.weather.rainVisible,
+        firefliesVisible: this.weather.firefliesVisible,
+        rainCount: this.weather.rainCount,
+        fireflyCount: this.weather.fireflyCount,
+        lightningTimer: Number(this._lightningTimer.toFixed(2))
+      } : null,
       time: this.time,
       fps: Math.round(this.fps),
       player: p.snapshot(),

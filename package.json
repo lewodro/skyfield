@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Skyfield — an endless procedural field above the clouds. Walk, glide and fly in the browser.",
+  "description": "Skyfield — an endless procedural field above the clouds. Walk, glide, fly, and listen to a generative piano in the browser.",
   "license": "MIT",
   "scripts": {
     "start": "node server.js",

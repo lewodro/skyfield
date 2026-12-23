@@ -1,12 +1,25 @@
 /*
  * Procedural soundscape. Everything is synthesised with the Web Audio API:
- * a two-layer wind bed that follows your speed, airy whooshes, soft thumps
- * and a pentatonic chime for every light you gather. No audio files.
+ * a two-layer wind bed that follows your speed, airy whooshes, soft thumps,
+ * a pentatonic chime for every light you gather, a soft rain bed, rolling
+ * thunder and a slow ambient piano. No audio files.
  */
+import { PianoComposer, midiToHz } from './piano.js';
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 
 const SCALE = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24, 26, 28, 31, 33, 36];
+
+/* Piano partials: slightly stretched in frequency, upper ones fade faster. */
+const PIANO_PARTIALS = [
+  [1.0, 1.0],
+  [2.001, 0.42],
+  [3.008, 0.17],
+  [4.02, 0.08],
+  [5.04, 0.035]
+];
+const PIANO_PARTIAL_SUM = PIANO_PARTIALS.reduce((sum, p) => sum + p[1], 0);
+const PIANO_LEVEL = 0.3;
 
 function makeNoiseBuffer(ctx, seconds, kind) {
   const length = Math.floor(ctx.sampleRate * seconds);
@@ -53,14 +66,33 @@ export class AudioEngine {
     this.ctx = null;
     this.muted = false;
     this.masterLevel = 0.82;
+    this.musicVolume = 0.7;
     this.windSetting = 1;
-    this.smooth = { speed: 0, flying: 0, wind: 1 };
+    this.smooth = { speed: 0, flying: 0, wind: 1, rain: 0 };
     this._lastUpdate = -1;
     this._state = { wind: 1, speed: 0, flying: false };
+    this.composer = new PianoComposer({ mood: 'golden' });
+    this._piano = { notes: 0, lastNoteAt: -1, lastMidi: 0, thunder: 0, lastThunderAt: -1 };
   }
 
   get available() {
     return typeof window !== 'undefined' && !!(window.AudioContext || window.webkitAudioContext);
+  }
+
+  get stats() {
+    return {
+      ctxState: this.ctx ? this.ctx.state : 'none',
+      notes: this._piano.notes,
+      lastNoteAt: this._piano.lastNoteAt,
+      lastMidi: this._piano.lastMidi,
+      thunder: this._piano.thunder,
+      lastThunderAt: this._piano.lastThunderAt,
+      musicVolume: this.musicVolume,
+      chord: this.composer.lastChord,
+      family: this.composer.family,
+      pendingFamily: this.composer.pendingFamily,
+      bar: this.composer.bar
+    };
   }
 
   _ensure() {
@@ -85,7 +117,7 @@ export class AudioEngine {
       this.master = master;
       this.compressor = comp;
 
-      // A small plate-ish reverb for chimes and singing.
+      // A small plate-ish reverb for chimes, singing, piano and thunder.
       const convolver = ctx.createConvolver();
       convolver.buffer = makeImpulse(ctx);
       const wet = ctx.createGain();
@@ -153,6 +185,39 @@ export class AudioEngine {
       this.rushFilter = rushFilter;
       this.rushGain = rushGain;
 
+      // Rain bed for storms: a bright, wide hiss that fades in with the mood.
+      const rainSrc = ctx.createBufferSource();
+      rainSrc.buffer = this.pink;
+      rainSrc.loop = true;
+      const rainHigh = ctx.createBiquadFilter();
+      rainHigh.type = 'highpass';
+      rainHigh.frequency.value = 620;
+      rainHigh.Q.value = 0.4;
+      const rainLow = ctx.createBiquadFilter();
+      rainLow.type = 'lowpass';
+      rainLow.frequency.value = 5200;
+      rainLow.Q.value = 0.3;
+      const rainGain = ctx.createGain();
+      rainGain.gain.value = 0;
+      rainSrc.connect(rainHigh);
+      rainHigh.connect(rainLow);
+      rainLow.connect(rainGain);
+      rainGain.connect(master);
+      rainSrc.start(0);
+      this.rainFilter = rainHigh;
+      this.rainGain = rainGain;
+
+      // Piano bus: its own volume, then into the shared reverb send.
+      const musicBus = ctx.createGain();
+      musicBus.gain.value = 0;
+      musicBus.connect(master);
+      const musicSend = ctx.createGain();
+      musicSend.gain.value = 0.5;
+      musicBus.connect(musicSend);
+      musicSend.connect(this.reverbSend);
+      this.musicBus = musicBus;
+      this.musicSend = musicSend;
+
       // Slow gust LFO on the wind bed.
       const lfo = ctx.createOscillator();
       lfo.frequency.value = 0.07;
@@ -184,16 +249,38 @@ export class AudioEngine {
     this.master.gain.setTargetAtTime(value, now, Math.max(0.02, seconds / 3));
   }
 
+  _applyMusicVolume(seconds = 0.3) {
+    if (!this.ctx || !this.musicBus) return;
+    const now = this.ctx.currentTime;
+    const target = this.musicVolume * 0.9;
+    this.musicBus.gain.cancelScheduledValues(now);
+    this.musicBus.gain.setTargetAtTime(target, now, Math.max(0.02, seconds / 3));
+  }
+
   resume() {
     if (!this._ensure()) return;
     if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
     this._fadeMaster(this.muted ? 0 : this.masterLevel, 0.6);
+    this._applyMusicVolume(0.8);
+    if (!this.muted) this.composer.reset();
   }
 
   setMuted(muted) {
     this.muted = !!muted;
     if (!this.muted) this.resume();
-    else if (this.ctx) this._fadeMaster(0, 0.25);
+    else if (this.ctx) {
+      this._fadeMaster(0, 0.25);
+      this.composer.reset();
+    }
+  }
+
+  setMusicVolume(value) {
+    this.musicVolume = clamp(Number.isFinite(Number(value)) ? Number(value) : 0.7, 0, 1);
+    this._applyMusicVolume(0.25);
+  }
+
+  setMood(moodKey) {
+    this.composer.setMood(moodKey);
   }
 
   setWind(value) {
@@ -203,20 +290,23 @@ export class AudioEngine {
   }
 
   /* Called every frame with lightweight state; audio params update at 12 Hz. */
-  update({ wind, speed = 0, flying = false, time = 0 }) {
+  update({ wind, speed = 0, flying = false, time = 0, rain = 0 }) {
     this._state.wind = clamp((wind ?? 1) * this.windSetting, 0, 3);
     this._state.speed = speed;
     this._state.flying = flying;
     if (!this.ctx || this.muted) return;
+    this._updatePiano();
     if (time - this._lastUpdate < 0.08) return;
     const dt = this._lastUpdate < 0 ? 0.08 : Math.min(0.5, time - this._lastUpdate);
     this._lastUpdate = time;
 
     const s = this.smooth;
     const k = 1 - Math.exp(-dt * 2.6);
+    const kRain = 1 - Math.exp(-dt * 1.4);
     s.wind += (this._state.wind - s.wind) * k;
     s.speed += (speed - s.speed) * k;
     s.flying += ((flying ? 1 : 0) - s.flying) * k;
+    s.rain += ((rain || 0) - s.rain) * kRain;
 
     const now = this.ctx.currentTime;
     const gust = 0.82 + 0.18 * Math.sin(time * 0.37) * Math.sin(time * 0.13 + 1.2);
@@ -227,10 +317,107 @@ export class AudioEngine {
     this.lowGain.gain.setTargetAtTime(low, now, 0.25);
     this.midGain.gain.setTargetAtTime(mid, now, 0.25);
     this.rushGain.gain.setTargetAtTime(rush, now, 0.22);
+    this.rainGain.gain.setTargetAtTime(s.rain * 0.12, now, 0.4);
     this.lowFilter.frequency.setTargetAtTime(300 + s.wind * 110 + s.flying * s.speed * 12, now, 0.3);
     this.midFilter.frequency.setTargetAtTime(640 + s.wind * 160 + s.flying * s.speed * 16, now, 0.3);
     this.rushFilter.frequency.setTargetAtTime(420 + s.speed * 42, now, 0.25);
   }
+
+  /* ---------------------------------------------------------------- */
+  /* Piano                                                            */
+  /* ---------------------------------------------------------------- */
+
+  _updatePiano() {
+    if (!this.ctx || this.muted || !this.musicBus) return;
+    if (this.musicVolume <= 0.001) {
+      this.composer.reset();
+      return;
+    }
+    const now = this.ctx.currentTime;
+    const events = this.composer.pull(now, now + 1.8);
+    for (const event of events) this._schedulePianoNote(event);
+  }
+
+  _schedulePianoNote(event) {
+    const ctx = this.ctx;
+    if (!ctx || !this.musicBus) return;
+    const t0 = event.at;
+    if (!Number.isFinite(t0) || t0 < ctx.currentTime - 0.25) return;
+    const start = Math.max(t0, ctx.currentTime + 0.005);
+    const f = midiToHz(event.midi);
+    const velocity = clamp(event.velocity, 0.05, 1);
+
+    // Per-note stereo placement.
+    const voice = ctx.createGain();
+    voice.gain.value = 1;
+    let out = voice;
+    if (typeof ctx.createStereoPanner === 'function') {
+      const panner = ctx.createStereoPanner();
+      panner.pan.setValueAtTime(clamp(event.pan || 0, -1, 1), start);
+      voice.connect(panner);
+      out = panner;
+    }
+    out.connect(this.musicBus);
+
+    // A soft low-pass keeps the tone warm and opens slightly with velocity.
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(Math.min(9000, Math.max(650, f * (3.2 + velocity * 4.5))), start);
+    filter.Q.value = 0.35;
+    filter.connect(voice);
+
+    const decay = 2.6 + Math.max(0, 54 - event.midi) * 0.045;
+    const brightness = 0.55 + velocity * 0.85;
+    for (let i = 0; i < PIANO_PARTIALS.length; i++) {
+      const [ratio, amp] = PIANO_PARTIALS[i];
+      const freq = f * ratio * (1 + 0.00012 * ratio * ratio);
+      if (freq > 9500) continue;
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, start);
+      osc.detune.setValueAtTime((Math.random() * 2 - 1) * 2.5, start);
+      const gain = ctx.createGain();
+      const peak = Math.max(0.0008, PIANO_LEVEL * velocity * (amp / PIANO_PARTIAL_SUM) * (i === 0 ? 1 : brightness));
+      const end = start + Math.max(0.45, decay / (1 + i * 0.55));
+      const attack = start + 0.008 + i * 0.0015;
+      const shoulder = Math.min(end - 0.08, start + 0.28 + i * 0.02);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.linearRampToValueAtTime(peak, attack);
+      gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak * 0.34), shoulder);
+      gain.gain.exponentialRampToValueAtTime(0.0001, end);
+      osc.connect(gain);
+      gain.connect(filter);
+      osc.start(start);
+      osc.stop(end + 0.06);
+    }
+
+    // A tiny filtered noise tick suggests the felt hammer.
+    if (this.white) {
+      const hammer = ctx.createBufferSource();
+      hammer.buffer = this.white;
+      const tickFilter = ctx.createBiquadFilter();
+      tickFilter.type = 'bandpass';
+      tickFilter.frequency.setValueAtTime(Math.min(4200, Math.max(900, f * 6)), start);
+      tickFilter.Q.value = 0.7;
+      const tickGain = ctx.createGain();
+      const tickPeak = Math.max(0.0008, 0.03 * velocity);
+      tickGain.gain.setValueAtTime(0.0001, start);
+      tickGain.gain.linearRampToValueAtTime(tickPeak, start + 0.004);
+      tickGain.gain.exponentialRampToValueAtTime(0.0001, start + 0.055);
+      hammer.connect(tickFilter);
+      tickFilter.connect(tickGain);
+      tickGain.connect(this.musicBus);
+      hammer.start(start, Math.random() * 0.8, 0.09);
+    }
+
+    this._piano.notes++;
+    this._piano.lastNoteAt = start;
+    this._piano.lastMidi = event.midi;
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* One-shots and weather                                            */
+  /* ---------------------------------------------------------------- */
 
   _tone(freq, { start = 0, length = 1.6, gain = 0.14, type = 'sine', wet = 0.6, attack = 0.012, detune = 0 } = {}) {
     if (!this.ctx || this.muted) return;
@@ -281,6 +468,70 @@ export class AudioEngine {
       send.connect(this.reverbSend);
     }
     src.start(t0, Math.random() * 1.2, length + 0.1);
+  }
+
+  /* Rolling thunder scheduled after the lightning flash. */
+  thunder(intensity = 1, delay = 0) {
+    if (!this.ctx || this.muted) return;
+    const ctx = this.ctx;
+    const s = clamp(Number(intensity) || 1, 0.2, 1.6);
+    const t0 = ctx.currentTime + Math.max(0, delay);
+    this._piano.thunder++;
+    this._piano.lastThunderAt = t0;
+
+    const rumble = (offset, length, gain, f0, f1, buffer) => {
+      const t = t0 + offset;
+      const src = ctx.createBufferSource();
+      src.buffer = buffer || this.brown;
+      src.loop = true;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.Q.value = 0.6;
+      filter.frequency.setValueAtTime(f0, t);
+      filter.frequency.exponentialRampToValueAtTime(Math.max(25, f1), t + length * 0.85);
+      const env = ctx.createGain();
+      env.gain.setValueAtTime(0.0001, t);
+      env.gain.exponentialRampToValueAtTime(Math.max(0.0002, gain), t + Math.min(0.22, length * 0.18));
+      env.gain.exponentialRampToValueAtTime(Math.max(0.0002, gain * 0.35), t + length * 0.45);
+      env.gain.exponentialRampToValueAtTime(0.0001, t + length);
+      src.connect(filter);
+      filter.connect(env);
+      env.connect(this.master);
+      if (this.reverbSend) {
+        const send = ctx.createGain();
+        send.gain.value = 0.35;
+        env.connect(send);
+        send.connect(this.reverbSend);
+      }
+      src.start(t, Math.random() * 1.5, length + 0.1);
+    };
+
+    rumble(0, 3.9, 0.34 * s, 170, 40, this.brown);
+    rumble(0.12, 2.7, 0.16 * s, 340, 70, this.pink);
+    rumble(0.55, 4.8, 0.2 * s, 110, 30, this.brown);
+
+    // A closer strike gets a short tearing crack before the roll.
+    if (s > 0.55) {
+      const crack = ctx.createBufferSource();
+      crack.buffer = this.white;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.Q.value = 0.9;
+      filter.frequency.setValueAtTime(1400, t0);
+      filter.frequency.exponentialRampToValueAtTime(180, t0 + 0.4);
+      const env = ctx.createGain();
+      env.gain.setValueAtTime(0.0001, t0);
+      env.gain.exponentialRampToValueAtTime(Math.max(0.0002, 0.11 * s), t0 + 0.012);
+      env.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.45);
+      crack.connect(filter);
+      filter.connect(env);
+      env.connect(this.master);
+      const send = ctx.createGain();
+      send.gain.value = 0.6;
+      env.connect(send);
+      send.connect(this.reverbSend);
+      crack.start(t0, Math.random() * 0.8, 0.55);
+    }
   }
 
   /* One note per gathered light, climbing a pentatonic ladder. */

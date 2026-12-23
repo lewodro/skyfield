@@ -26,6 +26,7 @@ export function createSky(scene) {
       uCloudShade: shared.uCloudShade,
       uCloudCover: shared.uCloudCover,
       uWind: shared.uWind,
+      uFlash: shared.uFlash,
       uSkyClouds: { value: 1 }
     },
     vertexShader: /* glsl */ `
@@ -38,7 +39,7 @@ export function createSky(scene) {
     fragmentShader: /* glsl */ `
       precision highp float;
       varying vec3 vDir;
-      uniform float uTime, uSunIntensity, uWind, uCloudCover, uSkyClouds;
+      uniform float uTime, uSunIntensity, uWind, uCloudCover, uSkyClouds, uFlash;
       uniform vec3 uSunDir, uSunColor, uZenith, uMid, uHorizon, uFogColor, uCloudLit, uCloudShade;
       ${NOISE_GLSL}
       void main() {
@@ -67,6 +68,7 @@ export function createSky(scene) {
           col = mix(col, ccol, cover * fade * 0.86);
         }
 
+        col += vec3(0.5, 0.58, 0.78) * uFlash * 0.5;
         float disc = smoothstep(0.99964, 0.99988, sd);
         col += uSunColor * disc * uSunIntensity * 13.0;
         gl_FragColor = vec4(col, 1.0);
@@ -140,7 +142,8 @@ export function createSky(scene) {
       uCloudLit: shared.uCloudLit,
       uCloudShade: shared.uCloudShade,
       uFogColor: shared.uFogColor,
-      uFogDensity: shared.uFogDensity
+      uFogDensity: shared.uFogDensity,
+      uFlash: shared.uFlash
     };
     const material = new THREE.ShaderMaterial({
       uniforms,
@@ -159,7 +162,7 @@ export function createSky(scene) {
         precision highp float;
         varying vec2 vWorld;
         varying vec3 vView;
-        uniform float uTime, uWind, uOpacity, uDensity, uPhase;
+        uniform float uTime, uWind, uOpacity, uDensity, uPhase, uFlash;
         uniform vec3 uSunDir, uSunColor, uCloudLit, uCloudShade;
         ${NOISE_GLSL}
         ${FOG_GLSL}
@@ -177,6 +180,7 @@ export function createSky(scene) {
           vec3 viewDir = normalize(vView);
           float toward = pow(max(dot(viewDir, uSunDir), 0.0), 6.0);
           col += uSunColor * toward * 0.28;
+          col += vec3(0.55, 0.64, 0.88) * uFlash * 1.15;
           float fog = skyfieldFog(dist * 0.55);
           alpha *= 1.0 - fog * 0.82;
           col = mix(col, uFogColor, fog * 0.42);

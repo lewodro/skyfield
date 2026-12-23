@@ -4,8 +4,20 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
   <meta name="theme-color" content="#0b0d13">
-  <meta name="description" content="Skyfield — an endless procedural field above the clouds. Walk the enormous hills, chase the light and fly.">
+  <meta name="description" content="Skyfield — an endless procedural field above the clouds. Walk the enormous hills, chase the light, take wing and listen to a procedural piano. Free in your browser.">
   <title>Skyfield — an endless field above the clouds</title>
+  <link rel="canonical" href="https://lewodro.github.io/skyfield/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Skyfield">
+  <meta property="og:title" content="Skyfield — an endless field above the clouds">
+  <meta property="og:description" content="Walk enormous procedural hills, sing to the grass, take wing above the cloud sea and listen to a soft piano. Free in your browser, no install.">
+  <meta property="og:url" content="https://lewodro.github.io/skyfield/">
+  <meta property="og:image" content="https://lewodro.github.io/skyfield/docs/golden-field.jpg">
+  <meta property="og:image:alt" content="Skyfield at golden hour: a cloaked traveller above a field of hills">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Skyfield — an endless field above the clouds">
+  <meta name="twitter:description" content="A procedural countryside in the browser: walk, sing to the grass, fly above the clouds and listen to a soft piano.">
+  <meta name="twitter:image" content="https://lewodro.github.io/skyfield/docs/golden-field.jpg">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23141a24'/%3E%3Cpath d='M32 8c2.4 12.2 8.3 18.6 22 24-13.7 5.4-19.6 11.8-22 24-2.4-12.2-8.3-18.6-22-24 13.7-5.4 19.6-11.8 22-24z' fill='%23ffd28c'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="./style.css">
   <script type="importmap">
@@ -117,6 +129,15 @@
             <span class="range-head"><span>Wind</span><output data-out="wind"></output></span>
             <input type="range" data-setting="wind" min="0" max="2" step="0.05" aria-label="Wind strength">
           </label>
+        </section>
+
+        <section class="panel-section">
+          <h3>Sound</h3>
+          <label class="range-row">
+            <span class="range-head"><span>Piano music</span><output data-out="music"></output></span>
+            <input type="range" data-setting="music" min="0" max="1" step="0.05" aria-label="Piano music volume">
+          </label>
+          <p class="panel-note">A slow, generative piano follows the time of day. Set it to 0 for wind alone; M mutes everything.</p>
         </section>
 
         <section class="panel-section">

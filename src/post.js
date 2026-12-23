@@ -72,7 +72,7 @@ export function createPost(renderer, options = {}) {
     precision highp float;
     varying vec2 vUv;
     uniform sampler2D tScene, tBloom;
-    uniform float uExposure, uBloom, uTime, uVignette, uGrain, uSaturation;
+    uniform float uExposure, uBloom, uTime, uVignette, uGrain, uSaturation, uFlash;
     ${TONEMAP_GLSL}
     vec3 linearToSRGB(vec3 c) {
       return mix(1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, c * 12.92, step(c, vec3(0.0031308)));
@@ -85,6 +85,8 @@ export function createPost(renderer, options = {}) {
       vec3 bloom = texture2D(tBloom, vUv).rgb;
       vec3 col = scene + bloom * uBloom;
       col *= uExposure;
+      col *= 1.0 + uFlash * 0.38;
+      col += vec3(0.012, 0.018, 0.035) * uFlash;
       col = skyfieldACES(col);
 
       // Slight filmic grade: lift shadows toward teal, warm highlights.
@@ -110,7 +112,8 @@ export function createPost(renderer, options = {}) {
     uTime: { value: 0 },
     uVignette: { value: 0.42 },
     uGrain: { value: 0.016 },
-    uSaturation: { value: 1.06 }
+    uSaturation: { value: 1.06 },
+    uFlash: { value: 0 }
   });
 
   let sceneRT = null;
@@ -194,6 +197,7 @@ export function createPost(renderer, options = {}) {
     compositeMaterial.uniforms.uVignette.value = params.vignette ?? 0.42;
     compositeMaterial.uniforms.uGrain.value = params.grain ?? 0.016;
     compositeMaterial.uniforms.uSaturation.value = params.saturation ?? 1.06;
+    compositeMaterial.uniforms.uFlash.value = params.flash ?? 0;
     pass(compositeMaterial, null);
   }
 

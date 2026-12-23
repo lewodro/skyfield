@@ -22,7 +22,10 @@ const EXTRA = {
     exposure: 1.0,
     saturation: 1.08,
     fogScale: 1.0,
-    bloom: 0.52
+    bloom: 0.52,
+    rain: 0,
+    fireflies: 0.06,
+    lightning: 0
   },
   noon: {
     sunDir: [0.16, 0.86, 0.48],
@@ -38,7 +41,10 @@ const EXTRA = {
     exposure: 0.94,
     saturation: 1.06,
     fogScale: 0.95,
-    bloom: 0.4
+    bloom: 0.4,
+    rain: 0,
+    fireflies: 0,
+    lightning: 0
   },
   golden: {
     sunDir: [0.30, 0.20, 0.93],
@@ -54,7 +60,10 @@ const EXTRA = {
     exposure: 1.0,
     saturation: 1.14,
     fogScale: 1.02,
-    bloom: 0.7
+    bloom: 0.7,
+    rain: 0,
+    fireflies: 0.18,
+    lightning: 0
   },
   dawn: {
     sunDir: [-0.40, 0.18, 0.90],
@@ -70,7 +79,10 @@ const EXTRA = {
     exposure: 0.98,
     saturation: 1.12,
     fogScale: 1.05,
-    bloom: 0.62
+    bloom: 0.62,
+    rain: 0,
+    fireflies: 0.35,
+    lightning: 0
   },
   dusk: {
     sunDir: [0.44, 0.13, 0.89],
@@ -86,7 +98,10 @@ const EXTRA = {
     exposure: 0.96,
     saturation: 1.12,
     fogScale: 1.08,
-    bloom: 0.66
+    bloom: 0.66,
+    rain: 0,
+    fireflies: 0.85,
+    lightning: 0
   },
   night: {
     sunDir: [0.32, 0.54, 0.78],
@@ -102,7 +117,10 @@ const EXTRA = {
     exposure: 1.06,
     saturation: 1.0,
     fogScale: 1.1,
-    bloom: 0.85
+    bloom: 0.85,
+    rain: 0,
+    fireflies: 1.0,
+    lightning: 0
   },
   storm: {
     sunDir: [0.24, 0.48, 0.84],
@@ -118,7 +136,10 @@ const EXTRA = {
     exposure: 0.92,
     saturation: 0.72,
     fogScale: 1.55,
-    bloom: 0.3
+    bloom: 0.3,
+    rain: 1.0,
+    fireflies: 0,
+    lightning: 0.95
   }
 };
 
@@ -158,7 +179,10 @@ function build(key) {
     cloudShade: extra.cloudShade.slice(),
     cloudCover: extra.cloudCover,
     stars: light.stars,
-    wind: key === 'storm' ? 1.45 : key === 'night' ? 0.7 : 1.0
+    wind: key === 'storm' ? 1.45 : key === 'night' ? 0.7 : 1.0,
+    rain: extra.rain,
+    fireflies: extra.fireflies,
+    lightning: extra.lightning
   };
 }
 
@@ -189,7 +213,10 @@ export function blendMood(a, b, t) {
     cloudShade: mixArr(a.cloudShade, b.cloudShade),
     cloudCover: mix(a.cloudCover, b.cloudCover),
     stars: mix(a.stars, b.stars),
-    wind: mix(a.wind, b.wind)
+    wind: mix(a.wind, b.wind),
+    rain: mix(a.rain, b.rain),
+    fireflies: mix(a.fireflies, b.fireflies),
+    lightning: mix(a.lightning, b.lightning)
   };
   return out;
 }

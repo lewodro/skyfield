@@ -15,7 +15,8 @@ export const SETTINGS_DEFAULTS = {
   secondary: 0.15,
   velocity: 0.5,
   sensitivity: 1,
-  fov: 58
+  fov: 58,
+  music: 0.7
 };
 
 export const SETTINGS_LIMITS = {
@@ -27,7 +28,8 @@ export const SETTINGS_LIMITS = {
   secondary: [0, 0.5],
   velocity: [0, 1],
   sensitivity: [0.4, 2],
-  fov: [50, 76]
+  fov: [50, 76],
+  music: [0, 1]
 };
 
 const FORMATTERS = {
@@ -39,7 +41,8 @@ const FORMATTERS = {
   secondary: (v) => v.toFixed(2),
   velocity: (v) => v.toFixed(2),
   sensitivity: (v) => v.toFixed(2) + '×',
-  fov: (v) => v.toFixed(0) + '°'
+  fov: (v) => v.toFixed(0) + '°',
+  music: (v) => Math.round(v * 100) + '%'
 };
 
 const QUALITY_NOTES = {

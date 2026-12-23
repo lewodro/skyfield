@@ -41,6 +41,9 @@ test('root serves the game page with import map and security headers', async () 
   assert.match(html, /id="stage"/);
   assert.match(html, /id="flyButton"/);
   assert.match(html, /id="stick"/);
+  assert.match(html, /property="og:url" content="https:\/\/lewodro\.github\.io\/skyfield\/"/);
+  assert.match(html, /name="twitter:card" content="summary_large_image"/);
+  assert.match(html, /data-setting="music"/);
 });
 
 test('module scripts and vendored libraries get JavaScript MIME types', async () => {

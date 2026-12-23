@@ -38,6 +38,9 @@ test('every Fieldwork lighting preset becomes a complete mood', () => {
     assert.ok(mood.bloom > 0 && mood.bloom <= 1);
     assert.ok(mood.wind > 0);
     assert.ok(mood.stars >= 0 && mood.stars <= 1);
+    for (const channel of ['rain', 'fireflies', 'lightning']) {
+      assert.ok(Number.isFinite(mood[channel]) && mood[channel] >= 0 && mood[channel] <= 1, `${key}.${channel}`);
+    }
   }
 });
 
@@ -53,6 +56,16 @@ test('moods have distinct characters: night is dark, noon is bright and storm is
   assert.ok(MOODS.storm.fogDensity > MOODS.noon.fogDensity);
   assert.ok(MOODS.golden.cloudCover > MOODS.noon.cloudCover, 'golden hour keeps more blue sky open');
   assert.ok(MOODS.storm.cloudCover < MOODS.noon.cloudCover, 'storm fills the sky with cloud');
+  assert.equal(MOODS.storm.rain, 1);
+  assert.ok(MOODS.storm.lightning > 0.8);
+  assert.equal(MOODS.noon.rain, 0);
+  assert.equal(MOODS.golden.rain, 0);
+  assert.equal(MOODS.storm.fireflies, 0);
+  assert.ok(MOODS.night.fireflies > MOODS.dusk.fireflies);
+  assert.ok(MOODS.dusk.fireflies > MOODS.dawn.fireflies);
+  assert.ok(MOODS.dawn.fireflies > MOODS.golden.fireflies);
+  assert.equal(MOODS.noon.fireflies, 0);
+  assert.equal(MOODS.night.lightning, 0);
 });
 
 test('blending moods interpolates every visual parameter', () => {
@@ -65,7 +78,7 @@ test('blending moods interpolates every visual parameter', () => {
   assert.equal(end.key, 'night');
   assert.equal(blendMood(a, b, 0.49).key, 'golden');
   assert.equal(blendMood(a, b, 0.5).key, 'night');
-  for (const key of ['fogDensity', 'exposure', 'sunIntensity', 'ambient', 'bloom', 'saturation', 'cloudCover', 'stars', 'wind']) {
+  for (const key of ['fogDensity', 'exposure', 'sunIntensity', 'ambient', 'bloom', 'saturation', 'cloudCover', 'stars', 'wind', 'rain', 'fireflies', 'lightning']) {
     assert.ok(Math.abs(mid[key] - (a[key] + b[key]) / 2) < 1e-12, key);
   }
   for (const key of ['zenith', 'horizon', 'mid', 'sunColor', 'fogColor', 'cloudLit', 'cloudShade']) {

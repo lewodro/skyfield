@@ -119,6 +119,8 @@ async def desktop_playthrough(browser, base, report, software, shots):
     report.check(st["hudVisible"] and not st["veilVisible"] and st["started"], "loading veil is gone and the HUD is showing")
     report.check(st["stats"]["chunks"] > 0 and st["stats"]["blades"] > 0 and st["stats"]["pending"] == 0, "terrain chunks and grass are fully streamed")
     report.check(st["errors"] == [], "no runtime errors after start")
+    report.check(st["renderScale"] == 1 and st["settings"]["music"] == 0.7, "test mode keeps render scale fixed and piano volume defaults to 70%")
+    report.check((st.get("audio") or {}).get("ctxState") == "none", "audio stays silent in the muted test start")
     await page.screenshot(path=str(shots / f"desktop-{mode}-01-start.png"))
 
     # ---- Walking -----------------------------------------------------
@@ -258,7 +260,23 @@ async def desktop_playthrough(browser, base, report, software, shots):
         report.check(recovered["player"]["grounded"] and recovered["player"]["altitude"] == 0, "traveller stands on the terrain after landing")
         report.check(recovered["player"]["energy"] >= landed_energy, "wing energy recovers on the ground")
 
-    # ---- Settings panel: mood, wind, quality -------------------------
+    # ---- Procedural piano, mute toggle --------------------------------
+    await page.keyboard.press("m")
+    audio_state = None
+    for _ in range(60):
+        await asyncio.sleep(0.15)
+        audio_state = await get_state(page)
+        info = audio_state.get("audio") or {}
+        if info.get("ctxState") == "running" and info.get("notes", 0) >= 2:
+            break
+    info = (audio_state or {}).get("audio") or {}
+    report.check(info.get("ctxState") == "running", f"unmuting with M starts the AudioContext ({info.get('ctxState')})")
+    report.check(info.get("notes", 0) >= 2, f"the generative piano schedules notes ({info.get('notes')})")
+    report.check(info.get("family") == "warm" and info.get("chord") is not None, f"golden hour plays the warm progression ({info.get('chord')})")
+    report.check(abs(info.get("musicVolume", 0) - 0.7) < 1e-6, "the piano bus starts at 70% volume")
+    report.check(audio_state is not None and not audio_state["muted"], "M toggles sound back on")
+
+    # ---- Settings panel: mood, wind, music, quality ------------------
     await page.click("#settingsBtn")
     await asyncio.sleep(0.7)
     opened = await get_state(page)
@@ -276,6 +294,15 @@ async def desktop_playthrough(browser, base, report, software, shots):
     wind = await get_state(page)
     report.check(wind["settings"]["wind"] > 1.1, f"wind slider changes the world ({wind['settings']['wind']:.2f})")
     report.check(math.isclose(await page.evaluate("() => Skyfield.game.interaction.params.strength"), wind["settings"]["strength"], rel_tol=1e-6), "interaction parameters stay in sync with the settings")
+    report.check((await page.inner_text("output[data-out='music']")) == "70%", "settings panel shows the piano music slider at 70%")
+    await page.focus("input[data-setting='music']")
+    for _ in range(2):
+        await page.keyboard.press("ArrowLeft")
+    await asyncio.sleep(0.3)
+    volume = await get_state(page)
+    report.check(abs(volume["settings"]["music"] - 0.6) < 1e-6, f"music slider changes the setting ({volume['settings']['music']:.2f})")
+    report.check(abs((volume.get("audio") or {}).get("musicVolume", 0) - 0.6) < 1e-6, "audio engine follows the music slider")
+    report.check((await page.inner_text("output[data-out='music']")) == "60%", "music readout reflects the new volume")
     await page.keyboard.press("Escape")
     await asyncio.sleep(0.7)
     closed = await get_state(page)
@@ -287,6 +314,55 @@ async def desktop_playthrough(browser, base, report, software, shots):
     await asyncio.sleep(0.4)
     cycled = await get_state(page)
     report.check(cycled["mood"] == "night", f"mood chip cycles to the next mood ({cycled['mood']})")
+
+    # ---- Night fireflies ----------------------------------------------
+    await page.evaluate("Skyfield.setMood('night', true)")
+    night = None
+    for _ in range(40):
+        await asyncio.sleep(0.2)
+        night = await get_state(page)
+        nw = night.get("weather") or {}
+        if nw.get("fireflies", 0) > 0.9 and nw.get("firefliesVisible"):
+            break
+    nw = (night or {}).get("weather") or {}
+    report.check(nw.get("fireflies", 0) > 0.9 and nw.get("firefliesVisible"), f"night wakes fireflies over the grass ({nw.get('fireflies')})")
+    report.check(nw.get("fireflyCount", 0) > 0 and not nw.get("rainVisible"), "fireflies are quality-scaled and stay off in dry weather")
+    na = (night or {}).get("audio") or {}
+    report.check(na.get("family") == "night" or na.get("pendingFamily") == "night", f"piano queues the night progression family ({na.get('family')} -> {na.get('pendingFamily')})")
+    await page.screenshot(path=str(shots / f"desktop-{mode}-05b-night-fireflies.png"))
+
+    # ---- Storm rain, lightning and thunder ----------------------------
+    await page.evaluate("Skyfield.setMood('storm', true)")
+    storm = None
+    for _ in range(40):
+        await asyncio.sleep(0.2)
+        storm = await get_state(page)
+        sw = storm.get("weather") or {}
+        if storm["mood"] == "storm" and sw.get("rain", 0) > 0.9 and sw.get("rainVisible"):
+            break
+    sw = (storm or {}).get("weather") or {}
+    report.check(sw.get("rain", 0) > 0.9 and sw.get("rainVisible"), f"storm turns on the rain curtain ({sw.get('rain')})")
+    report.check(sw.get("rainCount", 0) > 0 and not sw.get("firefliesVisible"), "rain is quality-scaled and fireflies stay away")
+    report.check((storm or {}).get("audio", {}).get("family") == "storm" or (storm or {}).get("audio", {}).get("pendingFamily") == "storm", "piano queues the storm progression family")
+    strikes_before = sw.get("strikes", 0)
+    thunder_before = ((storm or {}).get("audio") or {}).get("thunder", 0)
+    strike = await page.evaluate("Skyfield.lightning()")
+    await asyncio.sleep(0.05)
+    lit = await get_state(page)
+    lw = lit.get("weather") or {}
+    report.check(bool(strike) and strike.get("distance", 0) > 100, f"lightning strikes in the distance ({round((strike or {}).get('distance', 0))} m away)")
+    report.check(lw.get("strikes") == strikes_before + 1 and lw.get("flash", 0) > 0.2, f"the strike flashes the sky ({lw.get('flash')})")
+    report.check((lit.get("audio") or {}).get("thunder", 0) == thunder_before + 1, "thunder is scheduled with the flash")
+    await page.screenshot(path=str(shots / f"desktop-{mode}-05c-storm.png"))
+    faded = None
+    for _ in range(60):
+        await asyncio.sleep(0.2)
+        candidate = await get_state(page)
+        if (candidate.get("weather") or {}).get("flash", 0) < 0.05:
+            faded = candidate
+            break
+    report.check(faded is not None, "the lightning flash fades quickly")
+    await page.screenshot(path=str(shots / f"desktop-{mode}-05d-storm-calm.png"))
 
     # ---- Photo mode ---------------------------------------------------
     await page.keyboard.press("p")
