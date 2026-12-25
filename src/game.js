@@ -1005,6 +1005,7 @@ export class Game {
       diving: p.diving,
       airSpeed: p.airSpeed,
       soulInteraction: this.souls ? this.souls.soulInteraction : 0,
+      souls: this.souls ? this.souls.connected : 0,
       time: this.time,
       origin,
       groundY

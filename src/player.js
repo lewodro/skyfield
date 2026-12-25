@@ -130,6 +130,8 @@ export class Player {
     this.impact = 0;         // landing impact (m/s at touchdown)
     this.wind = null;        // optional WindField instance (set by game.js)
     this.windVec = null;     // last sampled wind vector { x, z, y }
+    this.climbBlend = 0;     // smoothed climb-control authority (eases Space in/out)
+    this.diveBlend = 0;      // smoothed dive-control authority
 
     this._wasDiving = false;
     this._wasStalled = false;
@@ -264,7 +266,7 @@ export class Player {
         if ((jumpPressed && !jumpedThisFrame) || (ascendHeld && this.jumpTime > 0.16)) {
           if (this.energy > 1 || this.airTime < 0.3) {
             this.flying = true;
-            this.vy = Math.max(this.vy, 2.3);
+            this.vy = Math.max(this.vy, 0.8);
             this.energy = Math.max(0, this.energy - 2);
             this.events.push('fly');
           }
@@ -307,6 +309,13 @@ export class Player {
         const climbing = ascendHeld && this.energy > 0;
         const diving = descendHeld && !climbing;
         this.diving = diving;
+
+        // Smooth control authority: powered ascent / dive ease in and out
+        // instead of snapping, so holding Space gives a graceful lift rather
+        // than a vertical impulse.
+        const blendRate = 1 - Math.exp(-6.0 * dt);
+        this.climbBlend += ((climbing ? 1 : 0) - this.climbBlend) * blendRate;
+        this.diveBlend += ((diving ? 1 : 0) - this.diveBlend) * blendRate;
 
         // --- horizontal steering (drag toward a target airspeed) ---
         let targetSpeed = PLAYER.flySpeed;
@@ -354,9 +363,7 @@ export class Player {
         // A stalled wing sinks faster until airspeed recovers.
         const stallSink = clamp(PLAYER.stallSpeed - sh, 0, PLAYER.stallSpeed) * PLAYER.stallSink;
 
-        let controlAccel = 0;
-        if (climbing) controlAccel = PLAYER.climbAccel;
-        else if (diving) controlAccel = -PLAYER.diveAccel;
+        const controlAccel = PLAYER.climbAccel * this.climbBlend - PLAYER.diveAccel * this.diveBlend;
 
         const ay = -PLAYER.gravity
           + PLAYER.wingLift

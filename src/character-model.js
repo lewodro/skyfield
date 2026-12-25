@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from '../vendor/GLTFLoader.js';
+import { createCape } from './cape.js';
 import { clamp, smoothstep } from './noise.js';
 
 /*
@@ -117,6 +118,11 @@ export function createCharacter(scene, shared, group) {
   scene.add(shadow);
   controller.shadow = shadow;
 
+  // Physical cloth cape (independent of the GLB) with a soul-reactive hem.
+  const cape = createCape(shared);
+  group.add(cape.mesh);
+  controller.cape = cape.mesh;
+
   const loader = new GLTFLoader();
   loader.load(MODEL_URL,
     (gltf) => {
@@ -176,6 +182,16 @@ export function createCharacter(scene, shared, group) {
     const flying = !!state.flying;
     const grounded = !!state.grounded;
     const speed = state.groundSpeed ?? Math.hypot(state.vx || 0, state.vz || 0);
+
+    // Cloth cape runs every frame regardless of model load state.
+    cape.update(dt, {
+      time,
+      yaw: state.yaw ?? 0,
+      vx: state.vx ?? 0,
+      vy: state.vy ?? 0,
+      vz: state.vz ?? 0,
+      souls: state.souls ?? 0
+    });
 
     // Smooth flight blend.
     this._flight += ((flying ? 1 : 0) - this._flight) * (1 - Math.exp(-6 * dt));

@@ -383,17 +383,16 @@ export class CameraRig {
     const fz = Math.cos(this.yaw);
     this.forward.set(fx, 0, fz);
 
-    // Look-ahead: lead the focus along the velocity by `p.lookAhead` seconds.
-    const leadDist = clamp(this._lookAhead * speed, 0, 8);
-    const invSp = speed > 0.5 ? 1 / speed : 0;
-    const focusX = player.x + player.vx * invSp * leadDist;
+    // Camera anchor: the smoothed player position with NO look-ahead. The
+    // lead is applied only to the look target below, so the camera never
+    // drifts onto the traveller at speed (the old bug pulled the camera onto
+    // the character during a dive and made it vanish).
     const focusY = player.y + p.focusHeight;
-    const focusZ = player.z + player.vz * invSp * leadDist;
-    this.smoothFocus = this.smoothFocus || new THREE.Vector3(focusX, focusY, focusZ);
+    this.smoothFocus = this.smoothFocus || new THREE.Vector3(player.x, focusY, player.z);
     const ease = p.damping;
-    this.smoothFocus.x += (focusX - this.smoothFocus.x) * (1 - Math.exp(-ease * dt));
+    this.smoothFocus.x += (player.x - this.smoothFocus.x) * (1 - Math.exp(-ease * dt));
     this.smoothFocus.y += (focusY - this.smoothFocus.y) * (1 - Math.exp(-p.focusDamping * dt));
-    this.smoothFocus.z += (focusZ - this.smoothFocus.z) * (1 - Math.exp(-ease * dt));
+    this.smoothFocus.z += (player.z - this.smoothFocus.z) * (1 - Math.exp(-ease * dt));
     const sfx = this.smoothFocus.x;
     const sfy = this.smoothFocus.y;
     const sfz = this.smoothFocus.z;
@@ -429,10 +428,14 @@ export class CameraRig {
     this.position.set(camAbsX - origin.x, camY, camAbsZ - origin.z);
     this.camera.position.copy(this.position);
 
-    // Aim slightly above the focus so the horizon opens up.
-    const lookX = sfx + fx * 1.5;
+    // Look target leads along the travel direction (capped so the traveller
+    // stays comfortably in frame), while the camera keeps its full distance.
+    const leadDist = clamp(this._lookAhead * speed, 0, 5);
+    const dirX = speed > 0.5 ? player.vx / speed : fx;
+    const dirZ = speed > 0.5 ? player.vz / speed : fz;
+    const lookX = sfx + dirX * leadDist + fx * 1.2;
     const lookY = sfy + 0.25 + this.pitchBias * 0.5;
-    const lookZ = sfz + fz * 1.5;
+    const lookZ = sfz + dirZ * leadDist + fz * 1.2;
     this.focus.set(lookX - origin.x, lookY, lookZ - origin.z);
     this.camera.lookAt(this.focus);
 
