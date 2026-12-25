@@ -24,6 +24,7 @@ import { AudioEngine } from './audio.js';
 import { UI, SETTINGS_DEFAULTS, SETTINGS_LIMITS } from './ui.js';
 import { WindField } from './windfield.js';
 import { createSouls } from './souls.js';
+import { createAtmos } from './atmos.js';
 import { clamp } from './noise.js';
 
 const STORAGE = {
@@ -280,6 +281,8 @@ export class Game {
     this.motes.setRadius(this.quality.motesRadius);
     this.bursts = new Bursts(this.scene, shared);
     this.pollen = new PollenField(this.scene, shared);
+    this.atmos = createAtmos(this.scene, shared, {});
+    this.atmos.setDetail(this.qualityKey === 'high' ? 1 : this.qualityKey === 'medium' ? 0.75 : this.qualityKey === 'low' ? 0.5 : 0.3);
     this.weather = createWeather(this.scene, this.terrain, shared, {
       onThunder: (intensity, delay) => this.audio.thunder(intensity, delay)
     });
@@ -468,6 +471,7 @@ export class Game {
     this.sky.setClouds(this.quality.clouds);
     this.sky.setDetail(key !== 'minimal');
     this.weather.setQuality(key);
+    this.atmos.setDetail(key === 'high' ? 1 : key === 'medium' ? 0.75 : key === 'low' ? 0.5 : 0.3);
     this.ui.setQuality(key);
     this.resize(true);
     this._markSettingsDirty();
@@ -719,6 +723,7 @@ export class Game {
         if (this._stepAccum >= stride) {
           this._stepAccum = 0;
           this._stepSide = -this._stepSide;
+          this.audio.footstep(speed, speed > 6.4);
           const dirX = p.vx / speed;
           const dirZ = p.vz / speed;
           const sideX = -dirZ;
@@ -779,7 +784,7 @@ export class Game {
   _onSoulConnect(soul) {
     this.player.addEnergy(PLAYER.moteEnergy);
     this.bursts.spawn(soul.x, soul.y, soul.z, 20, 3.6);
-    this.audio.chime(this.souls.connected, false);
+    this.audio.soulConnect();
     this.ui.pulseEnergy();
     this.ui.toast(`A soul joins you · ${this.souls.connected}`, 'The wind opens a little wider', 2600);
     if (soul.windRiver) {
@@ -794,6 +799,7 @@ export class Game {
   }
 
   _onSoulsConnected(info) {
+    this.audio.soulDiscover();
     this.audio.chime(info.connected + 5, true);
     this.ui.toast('The field remembers', 'A river of wind carries you onward', 4200);
     if (info.windRiver) {
@@ -928,7 +934,7 @@ export class Game {
     this.souls.discover(p);
     this._updateLights();
 
-    this.audio.update({ wind: this._rawMoodWind, speed: p.speed, flying: p.flying, time: this.time, rain: this.moodNow.rain || 0 });
+    this.audio.update({ wind: this._rawMoodWind, speed: p.speed, flying: p.flying, time: this.time, rain: this.moodNow.rain || 0, bank: p.bank, grounded: p.grounded });
 
     this._hudTimer += dt;
     if (this._hudTimer >= 0.09) {
@@ -957,6 +963,7 @@ export class Game {
     const pointScale = this.post.height / (2 * Math.tan(halfFov));
     this.motes.update(p.x, p.z, this.time, pointScale * 0.52);
     this.souls.update(p, dt, pointScale * 0.52);
+    this.atmos.update(p, dt, pointScale * 0.52, this.camera);
 
     const groundY = this.terrain.heightAt(p.x, p.z);
     this.avatar.update({
@@ -1040,7 +1047,12 @@ export class Game {
       altitude: p.altitude,
       speed: p.speed,
       updraft: p.updraft,
-      flying: p.flying
+      flying: p.flying,
+      stamina: p.stamina,
+      airSpeed: p.airSpeed,
+      diving: p.diving,
+      souls: this.souls.connected,
+      glideRatio: p.glideRatio
     });
   }
 

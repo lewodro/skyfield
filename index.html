@@ -66,9 +66,18 @@
           </div>
         </div>
         <div class="readouts">
-          <div><span>Altitude</span><b id="altValue">0 m</b></div>
-          <div><span>Speed</span><b id="speedValue">0 m/s</b></div>
-          <div><span>Lift</span><b id="liftValue">—</b></div>
+          <div class="ro"><span>Altitude</span><b id="altValue">0 m</b></div>
+          <div class="ro"><span>Speed</span><b id="speedValue">0 m/s</b></div>
+          <div class="ro"><span>Lift</span><b id="liftValue">—</b></div>
+        </div>
+        <div class="flight-strip" aria-hidden="true">
+          <span class="strip-item"><span>Air</span><b id="airValue">—</b></span>
+          <span class="strip-item"><span>Glide</span><b id="glideValue">—</b></span>
+        </div>
+        <div class="souls" id="souls" aria-label="Connected souls" hidden>
+          <span class="souls-cap">Bonded</span>
+          <span class="souls-orbit" id="soulsOrbit" aria-hidden="true"></span>
+          <b id="soulsCount">0</b>
         </div>
       </section>
     </div>
@@ -217,7 +226,10 @@
     </div>
     <div class="veil-content">
       <p class="eyebrow">An endless field above the clouds</p>
-      <h1 class="veil-title">Sky<em>field</em></h1>
+      <h1 class="veil-title" aria-label="Skyfield">
+        <span class="title-word" aria-hidden="true">Sky</span>
+        <em class="title-word title-word--em" aria-hidden="true">field</em>
+      </h1>
       <p class="veil-tagline">Walk the enormous hills. Chase the light. When the ground falls away, hold on and rise.</p>
 
       <div class="veil-progress" id="veilProgress">
@@ -249,6 +261,26 @@
     <div class="noscript">Skyfield needs JavaScript and WebGL 2 to grow its hills.</div>
   </noscript>
 
+  <script>
+    // Prime the entrance: hide the wordmark above the viewport before paint so
+    // it can descend. Skipped under prefers-reduced-motion (title renders in
+    // place). Without JS this never runs, so the wordmark stays visible.
+    try {
+      if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        var veilEl = document.getElementById('loading');
+        if (veilEl) veilEl.classList.add('is-animating');
+      }
+    } catch (e) { /* ignore */ }
+    // Safety: if the entrance module never fires, restore the wordmark.
+    window.setTimeout(function () {
+      var titleEl = document.querySelector('.veil-title');
+      if (titleEl && !titleEl.classList.contains('is-live')) {
+        var v = document.getElementById('loading');
+        if (v) v.classList.remove('is-animating');
+      }
+    }, 2500);
+  </script>
+  <script type="module" src="./src/entrance.js"></script>
   <script type="module" src="./src/main.js"></script>
 </body>
 </html>

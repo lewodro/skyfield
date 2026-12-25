@@ -68,9 +68,10 @@ export class AudioEngine {
     this.masterLevel = 0.82;
     this.musicVolume = 0.7;
     this.windSetting = 1;
-    this.smooth = { speed: 0, flying: 0, wind: 1, rain: 0 };
+    this.smooth = { speed: 0, flying: 0, wind: 1, rain: 0, bank: 0, grounded: 0 };
     this._lastUpdate = -1;
-    this._state = { wind: 1, speed: 0, flying: false };
+    this._lastFootAt = -1;
+    this._state = { wind: 1, speed: 0, flying: false, bank: 0, grounded: false };
     this.composer = new PianoComposer({ mood: 'golden' });
     this._piano = { notes: 0, lastNoteAt: -1, lastMidi: 0, thunder: 0, lastThunderAt: -1 };
   }
@@ -185,6 +186,36 @@ export class AudioEngine {
       this.rushFilter = rushFilter;
       this.rushGain = rushGain;
 
+      // Cape / cloth flutter: a light, flappy mid hiss that rustles while you
+      // walk and whips as you bank through the air. Driven from update().
+      const clothSrc = ctx.createBufferSource();
+      clothSrc.buffer = this.pink;
+      clothSrc.loop = true;
+      clothSrc.playbackRate.value = 1.42;
+      const clothFilter = ctx.createBiquadFilter();
+      clothFilter.type = 'bandpass';
+      clothFilter.frequency.value = 520;
+      clothFilter.Q.value = 1.1;
+      const clothGain = ctx.createGain();
+      clothGain.gain.value = 0;
+      clothSrc.connect(clothFilter);
+      clothFilter.connect(clothGain);
+      clothGain.connect(master);
+      clothSrc.start(0);
+      this.clothFilter = clothFilter;
+      this.clothGain = clothGain;
+
+      // Flutter wobble on the cloth band (frequency only, so it never clips).
+      const clothLfo = ctx.createOscillator();
+      clothLfo.frequency.value = 5;
+      const clothLfoGain = ctx.createGain();
+      clothLfoGain.gain.value = 120;
+      clothLfo.connect(clothLfoGain);
+      clothLfoGain.connect(clothFilter.frequency);
+      clothLfo.start(0);
+      this.clothLfo = clothLfo;
+      this.clothLfoGain = clothLfoGain;
+
       // Rain bed for storms: a bright, wide hiss that fades in with the mood.
       const rainSrc = ctx.createBufferSource();
       rainSrc.buffer = this.pink;
@@ -289,11 +320,16 @@ export class AudioEngine {
     this._lastUpdate = -1;
   }
 
-  /* Called every frame with lightweight state; audio params update at 12 Hz. */
-  update({ wind, speed = 0, flying = false, time = 0, rain = 0 }) {
+  /* Called every frame with lightweight state; audio params update at 12 Hz.
+   * Optional keys (all default sensibly): `bank` (roll -1..1), `grounded`
+   * (bool) — both feed the cloth/cape bed. `update` keeps accepting exactly
+   * { wind, speed, flying, time, rain } as before. */
+  update({ wind, speed = 0, flying = false, time = 0, rain = 0, bank = 0, grounded = false }) {
     this._state.wind = clamp((wind ?? 1) * this.windSetting, 0, 3);
     this._state.speed = speed;
     this._state.flying = flying;
+    this._state.bank = bank;
+    this._state.grounded = grounded;
     if (!this.ctx || this.muted) return;
     this._updatePiano();
     if (time - this._lastUpdate < 0.08) return;
@@ -307,12 +343,20 @@ export class AudioEngine {
     s.speed += (speed - s.speed) * k;
     s.flying += ((flying ? 1 : 0) - s.flying) * k;
     s.rain += ((rain || 0) - s.rain) * kRain;
+    s.bank += ((bank || 0) - s.bank) * k;
+    s.grounded += ((grounded ? 1 : 0) - s.grounded) * k;
 
     const now = this.ctx.currentTime;
     const gust = 0.82 + 0.18 * Math.sin(time * 0.37) * Math.sin(time * 0.13 + 1.2);
     const low = (0.035 + s.wind * 0.055 + s.flying * s.speed * 0.0022) * gust;
     const mid = (0.010 + s.wind * 0.030 + s.flying * Math.min(0.05, s.speed * 0.0032)) * gust;
     const rush = s.flying * Math.min(0.16, 0.022 + s.speed * 0.0062) * (0.75 + s.wind * 0.25);
+
+    // Cloth bed: a soft rustle on foot, a whip in flight that sharpens as you bank.
+    const bankMag = Math.abs(s.bank);
+    const rustle = s.grounded * Math.min(0.030, s.speed * 0.0034);
+    const whip = s.flying * Math.min(0.095, 0.020 + s.speed * 0.0052) * (0.55 + bankMag * 0.95);
+    const cloth = rustle + whip;
 
     this.lowGain.gain.setTargetAtTime(low, now, 0.25);
     this.midGain.gain.setTargetAtTime(mid, now, 0.25);
@@ -321,6 +365,12 @@ export class AudioEngine {
     this.lowFilter.frequency.setTargetAtTime(300 + s.wind * 110 + s.flying * s.speed * 12, now, 0.3);
     this.midFilter.frequency.setTargetAtTime(640 + s.wind * 160 + s.flying * s.speed * 16, now, 0.3);
     this.rushFilter.frequency.setTargetAtTime(420 + s.speed * 42, now, 0.25);
+
+    // Cloth bed always fades with setTargetAtTime so mood/movement never clicks.
+    this.clothGain.gain.setTargetAtTime(cloth, now, 0.16);
+    this.clothFilter.frequency.setTargetAtTime(430 + s.speed * 24 + bankMag * 120 + s.flying * 70, now, 0.2);
+    this.clothLfo.frequency.setTargetAtTime(4 + s.speed * 0.9 + bankMag * 6 + s.flying * 2.5, now, 0.24);
+    this.clothLfoGain.gain.setTargetAtTime(90 + bankMag * 160 + s.flying * 60, now, 0.24);
   }
 
   /* ---------------------------------------------------------------- */
@@ -570,6 +620,77 @@ export class AudioEngine {
     this._tone(48, { length: 0.42, gain: 0.09 * s, type: 'sine', wet: 0.08, attack: 0.012 });
     this._noiseBurst({ length: 0.32, gain: 0.07 * s, f0: 520, f1: 160, q: 0.5, buffer: this.pink, wet: 0.15 });
   }
+
+  /*
+   * One footfall. game.js calls this once per stride from
+   * `_emitMovementSplats(dt)` where the step accumulator crosses a stride:
+   *
+   *     this.audio.footstep(speed, speed > 6.4, surface);
+   *
+   *   speed   = p.groundSpeed (m/s) — sets the loudness/brightness (pace)
+   *   running = true when sprinting (speed > 6.4) — crisper, brighter step
+   *   surface = 'grass' (default, soft) | 'rock' (hard) — e.g. derived from
+   *             this.terrain.biomeAt(p.x, p.z).rock > 0.5 ? 'rock' : 'grass'
+   */
+  footstep(speed = 2, running = false, surface = 'grass') {
+    if (!this.ctx || this.muted) return;
+    const now = this.ctx.currentTime;
+    if (now - this._lastFootAt < 0.055) return; // guard double-triggers per frame
+    this._lastFootAt = now;
+    const s = clamp(speed, 0, 20);
+    const pace = clamp(0.6 + (running ? 0.25 : 0) + s * 0.035, 0.6, 1.5);
+    const hard = surface === 'rock' || surface === 'stone' || surface === 'gravel';
+    if (hard) {
+      this._noiseBurst({ length: 0.06, gain: 0.05 * pace, f0: 1250, f1: 520, q: 0.9, buffer: this.white, wet: 0.08 });
+      this._tone(118, { length: 0.05, gain: 0.035 * pace, type: 'triangle', wet: 0.05, attack: 0.004 });
+    } else {
+      // Soft grass thud: a brown-noise scuff plus a low body, brighter when running.
+      this._noiseBurst({ length: 0.11, gain: 0.05 * pace, f0: 270, f1: 90, q: 0.55, buffer: this.brown, wet: 0.1 });
+      this._tone(74, { length: 0.12, gain: 0.05 * pace, type: 'sine', wet: 0.07, attack: 0.006 });
+      if (running) {
+        this._noiseBurst({ length: 0.07, gain: 0.028, f0: 430, f1: 170, q: 0.7, buffer: this.pink, wet: 0.1, start: 0.012 });
+      }
+    }
+  }
+
+  /* A hushed, rising shimmer when a lost soul is first noticed nearby.
+   * Plaintive (minor-flavoured) so it reads apart from the bright chime(). */
+  soulDiscover() {
+    if (!this.ctx || this.muted) return;
+    const base = 523.25; // C5
+    const ratios = [1, 1.1892, 1.5, 2, 2.3784, 3];
+    ratios.forEach((ratio, i) => {
+      this._tone(base * ratio, {
+        start: i * 0.06,
+        length: 2.4 - i * 0.13,
+        gain: 0.05 - i * 0.006,
+        type: i % 2 === 0 ? 'sine' : 'triangle',
+        wet: 1.1,
+        attack: 0.28,
+        detune: (Math.random() * 2 - 1) * 14
+      });
+    });
+    this._noiseBurst({ length: 1.6, gain: 0.02, f0: 900, f1: 2600, q: 1.2, buffer: this.pink, wet: 1.0 });
+  }
+
+  /* A warm resolving swell when a soul bonds to the traveller. */
+  soulConnect() {
+    if (!this.ctx || this.muted) return;
+    const root = 220; // A3
+    [1, 1.25, 1.5, 2].forEach((ratio, i) => {
+      this._tone(root * ratio, {
+        start: i * 0.04,
+        length: 3.0 - i * 0.2,
+        gain: 0.06 - i * 0.008,
+        type: 'sine',
+        wet: 1.2,
+        attack: 0.12
+      });
+    });
+    this._tone(root * 0.5, { length: 3.4, gain: 0.05, type: 'sine', wet: 0.9, attack: 0.2 });
+    this._noiseBurst({ length: 1.4, gain: 0.025, f0: 400, f1: 1800, q: 0.8, buffer: this.pink, wet: 1.0, start: 0.05 });
+  }
+
 
   /* Singing to the field: a warm open chord with a long tail. */
   sing() {

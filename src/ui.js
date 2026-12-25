@@ -72,6 +72,10 @@ export class UI {
     this._toastTimer = 0;
     this._pulseTimer = 0;
     this._mood = '';
+    this._idleTimer = 0;
+    this._idleDelay = 5000;
+    this._armIdle = this._armIdle.bind(this);
+    this._onActivity = () => { this._setIdle(false); this._armIdle(); };
 
     this.el = {
       veil: $('loading'),
@@ -106,6 +110,11 @@ export class UI {
       altValue: $('altValue'),
       speedValue: $('speedValue'),
       liftValue: $('liftValue'),
+      airValue: $('airValue'),
+      glideValue: $('glideValue'),
+      souls: $('souls'),
+      soulsOrbit: $('soulsOrbit'),
+      soulsCount: $('soulsCount'),
       hint: $('hint'),
       toast: $('toast'),
       toastTitle: $('toastTitle'),
@@ -124,7 +133,32 @@ export class UI {
     this._buildMoodGrid();
     this._buildQualityRow();
     this._bind();
+    this._bindIdle();
     this.setSettings(settings || SETTINGS_DEFAULTS);
+  }
+
+  /* HUD fades when the traveller rests: pointer/key/touch activity restores. */
+  _bindIdle() {
+    const events = ['pointermove', 'pointerdown', 'keydown', 'touchstart', 'wheel'];
+    for (const name of events) {
+      window.addEventListener(name, this._onActivity, { passive: true });
+    }
+    this._armIdle();
+  }
+
+  _armIdle() {
+    clearTimeout(this._idleTimer);
+    this._idleTimer = setTimeout(() => {
+      if (this.settingsOpen || this.photo) {
+        this._armIdle();
+        return;
+      }
+      this._setIdle(true);
+    }, this._idleDelay);
+  }
+
+  _setIdle(on) {
+    this.el.hud.classList.toggle('is-idle', !!on);
   }
 
   _buildMoodGrid() {
@@ -261,6 +295,8 @@ export class UI {
 
   showHud() {
     this.el.hud.classList.remove('is-hidden');
+    this._setIdle(false);
+    this._armIdle();
   }
 
   hideHud() {
@@ -347,6 +383,51 @@ export class UI {
     el.flightCard.classList.toggle('flying', !!data.flying);
     el.flightCard.classList.toggle('low', data.energy / data.maxEnergy < 0.2);
     el.energyOrb.classList.toggle('empty', data.energy <= 0.05);
+
+    /*
+     * Optional HUD fields (all are optional so the existing setHud call keeps
+     * working unchanged):
+     *   stamina    number 0..1  — normalized energy (drives the ember ring)
+     *   airSpeed   number m/s   — horizontal airspeed, shown in the flight strip
+     *   diving     boolean      — nose-down dive, adds a .diving state to the card
+     *   souls      number       — connected souls (renders the bonded constellation)
+     *   glideRatio number       — horizontal speed / sink, shown while gliding
+     */
+    if (typeof data.stamina === 'number') {
+      const stamina = Math.min(1, Math.max(0, data.stamina));
+      el.energyOrb.style.setProperty('--stamina', stamina.toFixed(3));
+      el.flightCard.classList.toggle('spent', stamina <= 0.05);
+    }
+    if (typeof data.diving === 'boolean') {
+      el.flightCard.classList.toggle('diving', data.diving);
+    }
+    if (el.airValue && typeof data.airSpeed === 'number') {
+      el.airValue.textContent = `${data.airSpeed.toFixed(1)} m/s`;
+    }
+    if (el.glideValue && typeof data.glideRatio === 'number') {
+      el.glideValue.textContent = data.glideRatio > 0 ? data.glideRatio.toFixed(1) : '—';
+    }
+    if (typeof data.souls === 'number') {
+      this._renderSouls(Math.max(0, Math.round(data.souls)));
+    }
+  }
+
+  /* Connected-souls constellation: one faint ember per bonded soul. */
+  _renderSouls(count) {
+    const el = this.el;
+    if (!el.souls || !el.soulsOrbit || !el.soulsCount) return;
+    const cap = 12;
+    const shown = Math.min(count, cap);
+    const dots = [];
+    for (let i = 0; i < shown; i++) {
+      const dot = document.createElement('i');
+      dot.className = 'on';
+      dot.style.setProperty('--k', i);
+      dots.push(dot);
+    }
+    el.soulsOrbit.replaceChildren(...dots);
+    el.soulsCount.textContent = String(count);
+    el.souls.hidden = count <= 0;
   }
 
   pulseEnergy() {
@@ -393,6 +474,7 @@ export class UI {
     this.el.settingsBtn.classList.toggle('is-active', this.settingsOpen);
     this.el.settingsBtn.setAttribute('aria-expanded', this.settingsOpen ? 'true' : 'false');
     if (this.settingsOpen) {
+      this._setIdle(false);
       setTimeout(() => {
         try { this.el.panelClose.focus({ preventScroll: true }); } catch { /* ignore */ }
       }, 120);
