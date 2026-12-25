@@ -1,19 +1,31 @@
 import * as THREE from 'three';
 import { FOG_GLSL } from './glsl.js';
-import { GRASS_TILE } from './terrain.js';
+import { GRASS_TILE, PALETTES } from './terrain.js';
 import { SPLAT_COUNT } from './interaction.js';
 
 /*
- * Instanced grass blades and wildflowers.
+ * Instanced field flora, modelled on the Fieldwork `FLORA` profiles.
  *
  * All instance data is in absolute world space. The vertex shaders subtract
  * the floating origin, so rebasing the world never moves a plant on screen.
  *
+ * Five flora types are grown here, each with a distinct procedural silhouette:
+ *
+ *   grass    (meadow / wild understory) — the classic tapered blade
+ *   wheat    (gold)                      — a tall slender stalk with a seed head
+ *   lavender (heather)                   — a low tuft with a purple spike
+ *   reeds    (wet lowland)               — a very tall thin stalk with a plume
+ *   fern     (wild)                      — a frond of leaflets (own geometry)
+ *
+ * grass/wheat/lavender/reeds share one ribbon geometry and are told apart by a
+ * per-instance `aType` plus a per-instance seed head (`aHead` start/amount/blend
+ * and `aHeadColor`); ferns use a second instanced geometry but the same material.
+ *
  * The wind / gust / colour / translucency model is ported from the Fieldwork
  * renderer (fieldwork-core.js `windSample` + `bladeColor`, and meadow.js's
- * field shader): a travelling-wave phase with a gust envelope, a quadratic
- * blade bend with a natural lean and arch droop, and a per-blade "shade"
- * term that drives exposure, tip shimmer and backlit translucency.
+ * field shader): layered travelling waves with a gust envelope, a quadratic
+ * blade bend with a natural lean and arch droop, and a per-blade "shade" term
+ * that drives exposure, tip shimmer and backlit translucency.
  */
 
 const SPLAT_GLSL = /* glsl */ `
@@ -51,24 +63,30 @@ const SPLAT_GLSL = /* glsl */ `
 `;
 
 /*
- * Fieldwork's wind model. `fieldworkGust` is the travelling-wave phase plus a
- * second harmonic (the "gust"), and `windBend` turns that into a directional
- * bend with a per-blade steady lean and a little lateral swirl.
+ * Fieldwork's wind model, layered so the whole field moves as one living mass:
+ * a slow broad swell (the coherent travelling wave), the classic mid wave, and
+ * a fast harmonic "gust" on top, plus fine per-blade flutter and turbulence.
  */
 const WIND_GLSL = /* glsl */ `
   float fieldworkGust(vec2 xz, float patchiness, float phase, float gustPhase) {
-    float wp = xz.x * 1.52 + xz.y * 0.97 - uTime * (1.65 + 0.63 * uWindStrength)
-             + patchiness * 2.7 + phase * 0.31;
-    return sin(wp) + 0.42 * sin(wp * 1.85 + xz.y * 0.5 + uTime + gustPhase * 6.2831);
+    // Broad, slow swell — the coherent wave that rolls across the whole field.
+    float swell = sin(xz.x * 0.58 + xz.y * 0.36 - uTime * (0.80 + 0.55 * uWindStrength) + phase * 0.35);
+    // The classic Fieldwork travelling wave.
+    float wave  = sin(xz.x * 1.52 + xz.y * 0.97 - uTime * (1.65 + 0.63 * uWindStrength) + patchiness * 2.7 + phase * 0.31);
+    // A faster harmonic that gives the field its layered gust structure.
+    float gust  = sin(xz.x * 2.73 + xz.y * 1.82 - uTime * (2.9 + 0.5 * uWindStrength) + gustPhase * 6.2831);
+    return 0.70 * (0.58 * swell + 0.48 * wave + 0.34 * gust);
   }
 
   vec2 windBend(vec2 xz, float phase, float gustPhase, float patchiness, float a, float b) {
     float gust = fieldworkGust(xz, patchiness, phase, gustPhase);
-    float flutter = 0.09 * sin(uTime * 5.0 + a * 15.0 + xz.x * 4.0);
+    // Fine flutter + a slow, spatially-local turbulence layer.
+    float flutter = 0.12 * sin(uTime * 5.0 + a * 15.0 + xz.x * 4.0 + xz.y * 3.0);
+    float turb = 0.09 * sin(uTime * 8.5 + a * 27.0 + xz.x * 7.0 - xz.y * 5.0) * (0.5 + 0.5 * sin(uTime * 0.9 + a * 9.0));
     vec2 dir = normalize(uWindDir + vec2(0.0001));
-    vec2 push = dir * (uWindStrength * (0.34 + 0.24 * gust + flutter));
-    push += dir * (b - 0.5) * 0.18;                       // steady per-blade lean
-    push += vec2(-dir.y, dir.x) * (0.04 + 0.07 * gust);   // lateral swirl
+    vec2 push = dir * (uWindStrength * (0.42 + 0.30 * gust + flutter + turb));
+    push += dir * (b - 0.5) * 0.20;                       // steady per-blade lean
+    push += vec2(-dir.y, dir.x) * (0.05 + 0.09 * gust);   // lateral swirl
     return push;
   }
 `;
@@ -157,6 +175,38 @@ const AWAKEN_GLSL = /* glsl */ `
     return clamp(s, 0.0, 1.0);
   }
 `;
+
+/*
+ * Flora profiles, modelled on Fieldwork's `FLORA`. `headStart`/`headAmount`/
+ * `headBlend` drive the seed-head / plume bulge and its colour; `type` selects
+ * the silhouette family. ferns have no head (they use a frond geometry).
+ */
+const FLORA = {
+  grass:    { type: 0, headStart: 0.0, headAmount: 0.0, headBlend: 0.0 },
+  wheat:    { type: 1, headStart: 0.58, headAmount: 2.4, headBlend: 0.80 },
+  lavender: { type: 2, headStart: 0.50, headAmount: 1.5, headBlend: 0.82 },
+  reeds:    { type: 3, headStart: 0.60, headAmount: 3.6, headBlend: 0.88 },
+  fern:     { type: 4, headStart: 0.0, headAmount: 0.0, headBlend: 0.0 }
+};
+
+/* Height / width profiles per type, as [base, range] in metres. Reeds and
+ * wheat are deliberately tall so the wind reads; lavender is a low tuft. */
+const PROFILE = {
+  grass:    { h: [0.45, 0.60], w: [0.030, 0.042] },
+  wheat:    { h: [0.85, 0.80], w: [0.026, 0.028] },
+  lavender: { h: [0.28, 0.42], w: [0.040, 0.034] },
+  reeds:    { h: [1.15, 0.95], w: [0.022, 0.020] },
+  rock:     { h: [0.20, 0.36], w: [0.026, 0.026] },
+  fern:     { h: [0.32, 0.30], w: [0.75, 0.35] }
+};
+
+/* Reeds keep their own wet-green / brown plume palette rather than a biome one. */
+const REED = { root: [0.055, 0.085, 0.038], tip: [0.30, 0.40, 0.16], head: [0.40, 0.31, 0.15] };
+
+function smoothstep(a, b, x) {
+  const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+}
 
 export function createGrassMaterials(shared, interaction) {
   const splatA = { value: interaction.posTime };
@@ -287,6 +337,9 @@ export function createGrassMaterials(shared, interaction) {
       attribute vec4 aParams2;  // a, b, patchiness, gustPhase
       attribute vec3 aRoot;
       attribute vec3 aTip;
+      attribute float aType;    // 0 grass, 1 wheat, 2 lavender, 3 reeds, 4 fern
+      attribute vec4 aHead;     // headStart, headAmount, headBlend, unused
+      attribute vec3 aHeadColor;
       attribute float aV;
       uniform float uTime, uWindStrength, uSunIntensity, uAmbient, uDenseRadius, uFieldRadius, uDetail;
       uniform vec2 uOrigin, uWindDir, uFieldCenter;
@@ -323,16 +376,23 @@ export function createGrassMaterials(shared, interaction) {
         float patchiness = aParams2.z;
         float gustPhase = aParams2.w;
 
+        // Seed head / plume: a width bulge plus a colour shift across a band
+        // near the tip (wheat spike, lavender tuft, reed plume). Disabled when
+        // aHead.y is 0 (grass / fern).
+        float headBand = step(0.01, aHead.y) * smoothstep(aHead.x, aHead.x + 0.06, v) * (1.0 - smoothstep(0.93, 1.0, v));
+        width *= 1.0 + aHead.y * headBand;
+
         // Wind + splats + continuous player influence.
         float splatEnergy, playerEnergy;
         vec2 splat = applySplats(aOffset.xz, phase, uTime, splatEnergy);
         vec2 player = playerInfluence(aOffset.xz, uTime, playerEnergy);
         vec2 wind = windBend(aOffset.xz, phase, gustPhase, patchiness, a, b);
-        vec2 bend = wind * 0.72 + splat + player;
+        vec2 bend = wind * 0.85 + splat + player;
         float bendLen = length(bend);
-        bend *= min(1.0, 1.5 / max(bendLen, 0.0001));
+        bend *= min(1.0, 1.8 / max(bendLen, 0.0001));
 
         // Fieldwork blade shape: quadratic bend + natural lean + arch droop.
+        // Ferns (aType >= 4) arch and droop a little harder, like a frond.
         vec3 absWorld = aOffset;
         absWorld.y -= 0.045;
         float vv = v * v;
@@ -342,7 +402,7 @@ export function createGrassMaterials(shared, interaction) {
         absWorld.xz += bend * height * vv;
         absWorld.xz += side * (0.10 * v * (a - 0.5)) * height;
         absWorld.xz += perp * ((a - 0.5) * vv * 0.36) * height;
-        float droop = min(0.68, 0.19 * bendLen * bendLen * 1.3);
+        float droop = min(0.72, 0.19 * bendLen * bendLen * 1.3 * (1.0 + 0.55 * step(3.5, aType)));
         absWorld.y += position.y * height * (1.0 - droop * vv);
 
         vec3 renderWorld = absWorld - vec3(uOrigin.x, 0.0, uOrigin.y);
@@ -361,6 +421,10 @@ export function createGrassMaterials(shared, interaction) {
         vec3 color = mix(aRoot, aTip, pow(v, 0.8));
         float tint = 0.82 + 0.18 * b + 0.08 * a + 0.14 * max(0.0, gust) * v * uWindStrength;
         color *= tint;
+        // Seed head / plume colour: blend toward the head colour and darken a
+        // touch across the same tip band the width bulge used.
+        color = mix(color, aHeadColor, aHead.z * headBand);
+        color *= 1.0 - 0.16 * aHead.y * headBand;
         // Fade far blades toward their root (ground) tone as they shrink, so
         // the halo merges seamlessly into the terrain texture (§6.2).
         color = mix(color, aRoot, edge * 0.8);
@@ -504,83 +568,133 @@ export function createGrassMaterials(shared, interaction) {
   return { grass, flower, common, sync };
 }
 
-function bladeGeometry(offsets, params, params2, roots, tips, count) {
+/* The tapered ribbon shared by grass / wheat / lavender / reeds. Two base
+ * corners, two mid corners, two head corners (so the seed head reads as a
+ * bulge rather than a spear) and a tip. aV tracks parametric height. */
+const RIBBON_POS = new Float32Array([
+  -0.5, 0.0, 0.0,
+   0.5, 0.0, 0.0,
+  -0.30, 0.50, 0.0,
+   0.30, 0.50, 0.0,
+  -0.20, 0.78, 0.0,
+   0.20, 0.78, 0.0,
+   0.0, 1.0, 0.0
+]);
+const RIBBON_V = new Float32Array([0, 0, 0.5, 0.5, 0.78, 0.78, 1.0]);
+const RIBBON_INDEX = [0, 2, 1, 1, 2, 3, 2, 4, 3, 3, 4, 5, 4, 6, 5];
+
+/* A fern frond: a spine of paired, drooping leaflets. Six leaflet pairs fan
+ * out from the centre line, widest in the middle and tapering toward the tip
+ * (the shader's `(1 - v*v)` width taper does the rest). */
+const FERN_LEAFLETS = [0.18, 0.32, 0.46, 0.60, 0.74, 0.88];
+const FERN_HALF = [0.30, 0.55, 0.70, 0.70, 0.55, 0.35];
+const FERN_POS = new Float32Array(FERN_LEAFLETS.length * 6 * 3);
+const FERN_V = new Float32Array(FERN_LEAFLETS.length * 6);
+const FERN_INDEX = [];
+for (let k = 0; k < FERN_LEAFLETS.length; k++) {
+  const vL = FERN_LEAFLETS[k];
+  const wL = FERN_HALF[k];
+  const base = k * 6;
+  const drop = 0.04;
+  // right leaflet (triangle): stem base, stem top, outward-drooping tip
+  FERN_POS.set([0.012, vL - 0.02, 0.0, 0.012, vL + 0.02, 0.0, wL, vL - drop, 0.0], base * 3);
+  // left leaflet (triangle)
+  FERN_POS.set([-0.012, vL - 0.02, 0.0, -0.012, vL + 0.02, 0.0, -wL, vL - drop, 0.0], (base + 3) * 3);
+  FERN_V.fill(vL, base, base + 6);
+  FERN_INDEX.push(base, base + 1, base + 2, base + 3, base + 4, base + 5);
+}
+
+function foliageGeometry(positions, v, indices, offsets, params, params2, roots, tips, type, head, headColor, count) {
   const geometry = new THREE.InstancedBufferGeometry();
-  // A tapered ribbon with a mid segment for curvature: two base corners, two
-  // mid corners, and a tip. aV tracks the parametric height along the blade.
-  const base = new Float32Array([
-    -0.5, 0.0, 0.0,
-    0.5, 0.0, 0.0,
-    -0.32, 0.55, 0.0,
-    0.32, 0.55, 0.0,
-    0.0, 1.0, 0.0
-  ]);
-  const v = new Float32Array([0, 0, 0.55, 0.55, 1]);
-  geometry.setAttribute('position', new THREE.BufferAttribute(base, 3));
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   geometry.setAttribute('aV', new THREE.BufferAttribute(v, 1));
-  geometry.setIndex([0, 2, 1, 1, 2, 3, 2, 4, 3]);
+  geometry.setIndex(indices);
   geometry.setAttribute('aOffset', new THREE.InstancedBufferAttribute(offsets.subarray(0, count * 3), 3));
   geometry.setAttribute('aParams', new THREE.InstancedBufferAttribute(params.subarray(0, count * 4), 4));
   geometry.setAttribute('aParams2', new THREE.InstancedBufferAttribute(params2.subarray(0, count * 4), 4));
   geometry.setAttribute('aRoot', new THREE.InstancedBufferAttribute(roots.subarray(0, count * 3), 3));
   geometry.setAttribute('aTip', new THREE.InstancedBufferAttribute(tips.subarray(0, count * 3), 3));
+  geometry.setAttribute('aType', new THREE.InstancedBufferAttribute(type.subarray(0, count), 1));
+  geometry.setAttribute('aHead', new THREE.InstancedBufferAttribute(head.subarray(0, count * 4), 4));
+  geometry.setAttribute('aHeadColor', new THREE.InstancedBufferAttribute(headColor.subarray(0, count * 3), 3));
   geometry.instanceCount = count;
   return geometry;
 }
 
-/* Build one 16 m x 16 m grass tile. Absolute world coordinates. */
-export function buildGrassTile(terrain, tx, tz, count) {
+/* A coarse biome grid (B+1)^2 so per-blade biome sampling stays cheap. */
+function makeBiomeGrid(terrain, tx, tz, B) {
   const size = GRASS_TILE;
   const x0 = tx * size;
   const z0 = tz * size;
-  const random = terrain.tileRandom(tx, tz, 1);
-
-  // Coarse biome grid (5 x 5) so per-blade colour is cheap.
-  const B = 5;
-  const heights = new Float32Array((B + 1) * (B + 1));
-  const slopes = new Float32Array((B + 1) * (B + 1));
+  const stride = B + 1;
+  const heights = new Float32Array(stride * stride);
+  const slopes = new Float32Array(stride * stride);
   for (let gz = 0; gz <= B; gz++) {
     for (let gx = 0; gx <= B; gx++) {
       const x = x0 + (gx / B) * size;
       const z = z0 + (gz / B) * size;
       const e = 0.6;
       const h = terrain.heightAt(x, z);
-      heights[gz * B + gx] = h;
-      slopes[gz * B + gx] = Math.hypot(terrain.heightAt(x - e, z) - terrain.heightAt(x + e, z), terrain.heightAt(x, z - e) - terrain.heightAt(x, z + e)) / (2 * e);
+      heights[gz * stride + gx] = h;
+      slopes[gz * stride + gx] = Math.hypot(
+        terrain.heightAt(x - e, z) - terrain.heightAt(x + e, z),
+        terrain.heightAt(x, z - e) - terrain.heightAt(x, z + e)
+      ) / (2 * e);
     }
   }
-  const bio = new Array((B + 1) * (B + 1));
+  const bio = new Array(stride * stride);
   for (let gz = 0; gz <= B; gz++) {
     for (let gx = 0; gx <= B; gx++) {
-      const i = gz * B + gx;
+      const i = gz * stride + gx;
       const x = x0 + (gx / B) * size;
       const z = z0 + (gz / B) * size;
       bio[i] = terrain.biomeAt(x, z, heights[i], slopes[i]);
     }
   }
-  function weightsAt(lx, lz) {
-    const gx = (lx / size) * B;
-    const gz = (lz / size) * B;
-    const ix = Math.min(B - 1, Math.floor(gx));
-    const iz = Math.min(B - 1, Math.floor(gz));
-    const fx = gx - ix;
-    const fz = gz - iz;
-    const a = bio[iz * B + ix];
-    const b = bio[iz * B + ix + 1];
-    const c = bio[(iz + 1) * B + ix];
-    const d = bio[(iz + 1) * B + ix + 1];
-    const w00 = (1 - fx) * (1 - fz);
-    const w10 = fx * (1 - fz);
-    const w01 = (1 - fx) * fz;
-    const w11 = fx * fz;
-    return {
-      meadow: a.meadow * w00 + b.meadow * w10 + c.meadow * w01 + d.meadow * w11,
-      gold: a.gold * w00 + b.gold * w10 + c.gold * w01 + d.gold * w11,
-      heather: a.heather * w00 + b.heather * w10 + c.heather * w01 + d.heather * w11,
-      wild: a.wild * w00 + b.wild * w10 + c.wild * w01 + d.wild * w11,
-      rock: a.rock * w00 + b.rock * w10 + c.rock * w01 + d.rock * w11
-    };
-  }
+  return { bio, B };
+}
+
+/* Bilinearly interpolate the biome grid at a tile-local position, adding the
+ * `reed` weight: wet (high moisture), flat, non-rocky lowland. */
+function sampleWeights(grid, lx, lz) {
+  const size = GRASS_TILE;
+  const B = grid.B;
+  const stride = B + 1;
+  const gx = (lx / size) * B;
+  const gz = (lz / size) * B;
+  const ix = Math.min(B - 1, Math.floor(gx));
+  const iz = Math.min(B - 1, Math.floor(gz));
+  const fx = gx - ix;
+  const fz = gz - iz;
+  const bio = grid.bio;
+  const a = bio[iz * stride + ix];
+  const b = bio[iz * stride + ix + 1];
+  const c = bio[(iz + 1) * stride + ix];
+  const d = bio[(iz + 1) * stride + ix + 1];
+  const w00 = (1 - fx) * (1 - fz);
+  const w10 = fx * (1 - fz);
+  const w01 = (1 - fx) * fz;
+  const w11 = fx * fz;
+  const mix = (k) => a[k] * w00 + b[k] * w10 + c[k] * w01 + d[k] * w11;
+  const meadow = mix('meadow');
+  const gold = mix('gold');
+  const heather = mix('heather');
+  const wild = mix('wild');
+  const rock = mix('rock');
+  const moisture = mix('moisture');
+  const slope = mix('slope');
+  const reed = smoothstep(0.56, 0.72, moisture) * (1.0 - rock) * (1.0 - smoothstep(0.14, 0.45, slope));
+  return { meadow, gold, heather, wild, rock, reed, moisture, slope };
+}
+
+/* Build one 16 m x 16 m foliage tile. Absolute world coordinates. */
+export function buildGrassTile(terrain, tx, tz, count) {
+  const size = GRASS_TILE;
+  const x0 = tx * size;
+  const z0 = tz * size;
+  const random = terrain.tileRandom(tx, tz, 1);
+
+  const grid = makeBiomeGrid(terrain, tx, tz, 5);
 
   const cap = Math.max(1, count);
   const offsets = new Float32Array(cap * 3);
@@ -588,17 +702,51 @@ export function buildGrassTile(terrain, tx, tz, count) {
   const params2 = new Float32Array(cap * 4);
   const roots = new Float32Array(cap * 3);
   const tips = new Float32Array(cap * 3);
+  const type = new Float32Array(cap);
+  const head = new Float32Array(cap * 4);
+  const headColor = new Float32Array(cap * 3);
   let written = 0;
 
   for (let i = 0; i < cap; i++) {
     const lx = random() * size;
     const lz = random() * size;
-    const weights = weightsAt(lx, lz);
+    const weights = sampleWeights(grid, lx, lz);
+    // Rocky ground stays thin: most blades are dropped, the few that remain
+    // are short sparse grass.
     if (weights.rock > 0.45 && random() < (weights.rock - 0.35) * 1.25) continue;
+
     const x = x0 + lx;
     const z = z0 + lz;
-    const palette = terrain.paletteAt(x, z, weights, random);
     const y = terrain.heightAt(x, z);
+
+    // Choose a flora type from the local biome weights. Wild spots grow the
+    // wild-green grass that ferns and wildflowers live among.
+    let kind;
+    let paletteKey;
+    if (weights.rock > 0.42) {
+      kind = 'grass';
+      paletteKey = 'rock';
+    } else {
+      const grassW = weights.meadow + weights.wild * 0.55;
+      const wheatW = weights.gold;
+      const lavenderW = weights.heather;
+      const reedW = weights.reed;
+      const total = grassW + wheatW + lavenderW + reedW;
+      const pick = random() * total;
+      if (pick < grassW) {
+        kind = 'grass';
+        paletteKey = weights.wild > weights.meadow ? 'wild' : 'meadow';
+      } else if (pick < grassW + wheatW) {
+        kind = 'wheat';
+        paletteKey = 'gold';
+      } else if (pick < grassW + wheatW + lavenderW) {
+        kind = 'lavender';
+        paletteKey = 'heather';
+      } else {
+        kind = 'reeds';
+        paletteKey = 'reed';
+      }
+    }
 
     // Fieldwork-style per-blade random keys: `a` (natural lean + glow), `b`
     // (wind variation + width), `patchiness` (phase), `gustPhase` (thinning rnd).
@@ -606,38 +754,46 @@ export function buildGrassTile(terrain, tx, tz, count) {
     const b = random();
     const patchiness = random();
     const gustPhase = random();
-
-    let height;
-    let width;
-    switch (palette.key) {
-      case 'gold':
-        height = 0.72 + random() * 0.72;
-        width = 0.036 + random() * 0.032;
-        break;
-      case 'heather':
-        height = 0.36 + random() * 0.46;
-        width = 0.03 + random() * 0.03;
-        break;
-      case 'wild':
-        height = 0.44 + random() * 0.56;
-        width = 0.034 + random() * 0.034;
-        break;
-      case 'rock':
-        height = 0.22 + random() * 0.38;
-        width = 0.028 + random() * 0.028;
-        break;
-      default:
-        height = 0.52 + random() * 0.72;
-        width = 0.036 + random() * 0.036;
-    }
-    // More natural per-blade variation in height and width.
-    height *= 0.72 + 0.56 * a;
-    width *= 0.62 + 0.76 * b;
-
     const phase = random() * Math.PI * 2;
     const yaw = random() * Math.PI * 2;
     const tint = random();
     const bright = 0.88 + random() * 0.22;
+
+    const profile = PROFILE[kind];
+    let height = profile.h[0] + random() * profile.h[1];
+    let width = profile.w[0] + random() * profile.w[1];
+    // Taller, more varied blades so the wind motion reads.
+    height *= 0.68 + 0.56 * a;
+    width *= 0.62 + 0.76 * b;
+
+    // Colours: the biome palette, or a dedicated reed palette. The seed head
+    // uses the bright/dry "tipB" tone (golden spike, purple tuft, brown plume).
+    let root;
+    let tip;
+    let tipB;
+    let headCol;
+    if (paletteKey === 'reed') {
+      root = REED.root;
+      tip = REED.tip;
+      tipB = REED.tip;
+      headCol = REED.head;
+    } else {
+      const p = PALETTES[paletteKey];
+      root = p.root;
+      tip = p.tip;
+      tipB = p.tipB;
+      headCol = p.tipB;
+    }
+
+    const f = FLORA[kind];
+    let headStart = 0;
+    let headAmount = 0;
+    let headBlend = 0;
+    if (f.headAmount > 0) {
+      headStart = f.headStart + random() * 0.12;
+      headAmount = f.headAmount * (0.75 + random() * 0.5);
+      headBlend = f.headBlend * (0.85 + random() * 0.15);
+    }
 
     offsets[written * 3] = x;
     offsets[written * 3 + 1] = y;
@@ -650,19 +806,102 @@ export function buildGrassTile(terrain, tx, tz, count) {
     params2[written * 4 + 1] = b;
     params2[written * 4 + 2] = patchiness;
     params2[written * 4 + 3] = gustPhase;
-    roots[written * 3] = palette.root[0] * bright;
-    roots[written * 3 + 1] = palette.root[1] * bright;
-    roots[written * 3 + 2] = palette.root[2] * bright;
-    const tipR = palette.tip[0] + (palette.tipB[0] - palette.tip[0]) * tint * 0.72;
-    const tipG = palette.tip[1] + (palette.tipB[1] - palette.tip[1]) * tint * 0.72;
-    const tipB = palette.tip[2] + (palette.tipB[2] - palette.tip[2]) * tint * 0.72;
+    roots[written * 3] = root[0] * bright;
+    roots[written * 3 + 1] = root[1] * bright;
+    roots[written * 3 + 2] = root[2] * bright;
+    const tipR = tip[0] + (tipB[0] - tip[0]) * tint * 0.72;
+    const tipG = tip[1] + (tipB[1] - tip[1]) * tint * 0.72;
+    const tipBc = tip[2] + (tipB[2] - tip[2]) * tint * 0.72;
     tips[written * 3] = tipR * bright;
     tips[written * 3 + 1] = tipG * bright;
-    tips[written * 3 + 2] = tipB * bright;
+    tips[written * 3 + 2] = tipBc * bright;
+    type[written] = f.type;
+    head[written * 4] = headStart;
+    head[written * 4 + 1] = headAmount;
+    head[written * 4 + 2] = headBlend;
+    head[written * 4 + 3] = 0;
+    headColor[written * 3] = headCol[0];
+    headColor[written * 3 + 1] = headCol[1];
+    headColor[written * 3 + 2] = headCol[2];
     written++;
   }
 
-  return bladeGeometry(offsets, params, params2, roots, tips, written);
+  return foliageGeometry(RIBBON_POS, RIBBON_V, RIBBON_INDEX, offsets, params, params2, roots, tips, type, head, headColor, written);
+}
+
+/* Sparse fern fronds for the wild biome. Own instanced geometry, same material. */
+export function buildFernTile(terrain, tx, tz, count) {
+  const size = GRASS_TILE;
+  const x0 = tx * size;
+  const z0 = tz * size;
+  const random = terrain.tileRandom(tx, tz, 23);
+  const grid = makeBiomeGrid(terrain, tx, tz, 5);
+  const p = PALETTES.wild;
+
+  const cap = Math.max(1, count);
+  const offsets = new Float32Array(cap * 3);
+  const params = new Float32Array(cap * 4);
+  const params2 = new Float32Array(cap * 4);
+  const roots = new Float32Array(cap * 3);
+  const tips = new Float32Array(cap * 3);
+  const type = new Float32Array(cap);
+  const head = new Float32Array(cap * 4);
+  const headColor = new Float32Array(cap * 3);
+  let written = 0;
+
+  for (let i = 0; i < cap; i++) {
+    const lx = random() * size;
+    const lz = random() * size;
+    const w = sampleWeights(grid, lx, lz);
+    const fernChance = w.wild * 0.15;
+    if (w.rock > 0.30) continue;
+    if (random() > fernChance) continue;
+
+    const x = x0 + lx;
+    const z = z0 + lz;
+    const y = terrain.heightAt(x, z);
+    const a = random();
+    const b = random();
+    const patchiness = random();
+    const gustPhase = random();
+    const phase = random() * Math.PI * 2;
+    const yaw = random() * Math.PI * 2;
+    const bright = 0.86 + random() * 0.24;
+
+    const profile = PROFILE.fern;
+    const height = (profile.h[0] + random() * profile.h[1]) * (0.72 + 0.5 * a);
+    const width = profile.w[0] + random() * profile.w[1];
+    const tint = random();
+
+    offsets[written * 3] = x;
+    offsets[written * 3 + 1] = y;
+    offsets[written * 3 + 2] = z;
+    params[written * 4] = height;
+    params[written * 4 + 1] = width;
+    params[written * 4 + 2] = phase;
+    params[written * 4 + 3] = yaw;
+    params2[written * 4] = a;
+    params2[written * 4 + 1] = b;
+    params2[written * 4 + 2] = patchiness;
+    params2[written * 4 + 3] = gustPhase;
+    roots[written * 3] = p.root[0] * bright;
+    roots[written * 3 + 1] = p.root[1] * bright;
+    roots[written * 3 + 2] = p.root[2] * bright;
+    tips[written * 3] = (p.tip[0] + (p.tipB[0] - p.tip[0]) * tint * 0.6) * bright;
+    tips[written * 3 + 1] = (p.tip[1] + (p.tipB[1] - p.tip[1]) * tint * 0.6) * bright;
+    tips[written * 3 + 2] = (p.tip[2] + (p.tipB[2] - p.tip[2]) * tint * 0.6) * bright;
+    type[written] = FLORA.fern.type;
+    head[written * 4] = 0;
+    head[written * 4 + 1] = 0;
+    head[written * 4 + 2] = 0;
+    head[written * 4 + 3] = 0;
+    headColor[written * 3] = 0;
+    headColor[written * 3 + 1] = 0;
+    headColor[written * 3 + 2] = 0;
+    written++;
+  }
+
+  return foliageGeometry(FERN_POS, FERN_V, FERN_INDEX, offsets, params, params2, roots, tips, type, head, headColor, written);
 }
 
 /* Wildflower heads, billboarded in the shader. */

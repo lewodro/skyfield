@@ -1,12 +1,20 @@
 import * as THREE from 'three';
 import { CHUNK_SIZE, GRASS_TILE, LOD_SEGMENTS, chunkLod } from './terrain.js';
-import { createGrassMaterials, buildGrassTile, buildFlowerTile } from './grass.js';
+import { createGrassMaterials, buildGrassTile, buildFernTile, buildFlowerTile } from './grass.js';
 import { FOG_GLSL, NOISE_GLSL } from './glsl.js';
 import { QUALITY } from './quality.js';
 
 /* Vegetation LOD factor per quality tier. Higher = fuller grass and less
  * aggressive distance thinning in the shader. */
 const DETAIL = { minimal: 0.35, low: 0.5, medium: 0.72, high: 1.0 };
+
+/* Showcase density multiplier, applied to `quality.blades` per tile so the
+ * near field reads dense and continuous (still scaled by quality). Minimal is
+ * left at 1 so the CI smoke test on software WebGL stays tiny. */
+const DENSITY = { minimal: 1.0, low: 1.8, medium: 2.0, high: 2.4 };
+/* Ferns are sparse accents; this is the cap fraction of the per-tile blade
+ * count that buildFernTile is offered (most attempts are rejected by biome). */
+const FERN_FRACTION = 0.06;
 
 /* Sparse halo of grass tiles beyond the dense ring, so the distance LOD fades
  * out over real blades instead of stopping at a hard circle (§6.2). Halo tiles
@@ -325,19 +333,22 @@ export class World {
           // transition is ragged, not a straight line.
           let isHalo = d > grassRadius;
           if (d === grassRadius && rnd() < 0.5) isHalo = true;
-          const bladeCount = Math.max(1, Math.round((isHalo ? haloBlades : this.quality.blades) * dither));
+          const density = DENSITY[this.qualityKey] ?? 1;
+          const bladeCount = Math.max(1, Math.round((isHalo ? haloBlades : this.quality.blades) * dither * density));
           const flowerCount = Math.max(0, Math.round((isHalo ? haloFlowers : this.quality.flowers) * dither));
+          const fernCount = Math.max(0, Math.round(bladeCount * FERN_FRACTION));
           desired.set(this.chunkKey(tx, tz), {
             tx, tz, d,
             count: bladeCount,
             flowers: flowerCount,
+            ferns: fernCount,
             halo: isHalo
           });
         }
       }
       for (const [key, tile] of this.grassTiles) {
         const want = desired.get(key);
-        if (!want || want.count !== tile.count || want.flowers !== tile.flowers) this._removeGrassTile(key);
+        if (!want || want.count !== tile.count || want.flowers !== tile.flowers || want.ferns !== tile.ferns) this._removeGrassTile(key);
       }
       const queue = [];
       for (const [key, want] of desired) {
@@ -380,11 +391,29 @@ export class World {
     const meshes = [];
     const bladeGeometry = buildGrassTile(this.terrain, job.tx, job.tz, job.count);
     const blades = bladeGeometry.instanceCount;
+    const bladeTris = blades * (bladeGeometry.index ? bladeGeometry.index.count / 3 : 5);
     const bladeMesh = new THREE.Mesh(bladeGeometry, this.grassMaterials.grass);
     bladeMesh.frustumCulled = true;
     bladeMesh.matrixAutoUpdate = false;
     this.scene.add(bladeMesh);
     meshes.push(bladeMesh);
+
+    let ferns = 0;
+    let fernTris = 0;
+    if (job.ferns > 0) {
+      const fernGeometry = buildFernTile(this.terrain, job.tx, job.tz, job.ferns);
+      ferns = fernGeometry.instanceCount;
+      if (ferns > 0) {
+        fernTris = ferns * (fernGeometry.index ? fernGeometry.index.count / 3 : 12);
+        const fernMesh = new THREE.Mesh(fernGeometry, this.grassMaterials.grass);
+        fernMesh.frustumCulled = true;
+        fernMesh.matrixAutoUpdate = false;
+        this.scene.add(fernMesh);
+        meshes.push(fernMesh);
+      } else {
+        fernGeometry.dispose();
+      }
+    }
 
     let flowers = 0;
     if (job.flowers > 0) {
@@ -400,7 +429,19 @@ export class World {
         flowerGeometry.dispose();
       }
     }
-    const tile = { key: job.key, tx: job.tx, tz: job.tz, count: job.count, halo: !!job.halo, meshes, blades, flowers };
+    const flowerTris = flowers * 2;
+    const tile = {
+      key: job.key,
+      tx: job.tx,
+      tz: job.tz,
+      count: job.count,
+      halo: !!job.halo,
+      meshes,
+      blades,
+      ferns,
+      flowers,
+      triangles: bladeTris + fernTris + flowerTris
+    };
     tile.cy = this.terrain.heightAt(job.tx * GRASS_TILE + GRASS_TILE / 2, job.tz * GRASS_TILE + GRASS_TILE / 2);
     this.grassTiles.set(job.key, tile);
     this._setTileBounds(tile);
@@ -457,17 +498,19 @@ export class World {
 
     let blades = 0;
     let flowers = 0;
+    let ferns = 0;
+    let triangles = 0;
     let drawCalls = 0;
     let denseTiles = 0;
     let haloTiles = 0;
     for (const tile of this.grassTiles.values()) {
       blades += tile.blades;
       flowers += tile.flowers;
+      ferns += tile.ferns;
+      triangles += tile.triangles;
       drawCalls += tile.meshes.length;
       if (tile.halo) haloTiles++; else denseTiles++;
     }
-    // Each blade ribbon is 3 triangles, each flower quad is 2.
-    const triangles = blades * 3 + flowers * 2;
     const pending = this.pendingChunks.length + this.pendingGrass.length;
     this.stats = {
       chunks: this.chunks.size,
@@ -475,6 +518,7 @@ export class World {
       denseTiles,
       haloTiles,
       blades,
+      ferns,
       flowers,
       pending,
       built,
