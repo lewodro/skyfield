@@ -13,9 +13,20 @@ import { shared as defaultShared } from './shared.js';
 
 const RAIN_CAPACITY = 2400;
 const FIREFLY_CAPACITY = 140;
+const SNOW_CAPACITY = 1100;
 const RAIN_COUNTS = { minimal: 260, low: 900, medium: 1700, high: RAIN_CAPACITY };
 const FIREFLY_COUNTS = { minimal: 28, low: 56, medium: 100, high: FIREFLY_CAPACITY };
+const SNOW_COUNTS = { minimal: 140, low: 420, medium: 780, high: SNOW_CAPACITY };
 const RAIN_BOX = { x: 48, y: 32, z: 48 };
+const SNOW_BOX = { x: 56, y: 36, z: 56 };
+
+const FALLBACK_WIND_DIR = new THREE.Vector2(0.86, 0.32);
+
+/* A shared uniform reference, or a safe local copy if the caller passed a
+ * partial "shared" bag (defensive only; game.js passes the real one). */
+function windDirUniform(shared, name) {
+  return (shared && shared[name] && shared[name].value) ? shared[name] : { value: FALLBACK_WIND_DIR.clone() };
+}
 
 export function createWeather(scene, terrain, shared = defaultShared, options = {}) {
   const group = new THREE.Group();
@@ -48,7 +59,9 @@ export function createWeather(scene, terrain, shared = defaultShared, options = 
     uRain: { value: 0 },
     uPointScale: { value: 600 },
     uCenter: { value: new THREE.Vector3() },
-    uOrigin: shared.uOrigin
+    uOrigin: shared.uOrigin,
+    uWind: shared.uWind,
+    uWindDir: windDirUniform(shared, 'uWindDir')
   };
   const rainMaterial = new THREE.ShaderMaterial({
     uniforms: rainUniforms,
@@ -56,16 +69,16 @@ export function createWeather(scene, terrain, shared = defaultShared, options = 
       precision highp float;
       attribute float aSpeed;
       attribute float aSize;
-      uniform float uTime, uRain, uPointScale;
+      uniform float uTime, uRain, uPointScale, uWind;
       uniform vec3 uCenter;
-      uniform vec2 uOrigin;
+      uniform vec2 uOrigin, uWindDir;
       varying float vFade;
       void main() {
         vec3 box = vec3(${RAIN_BOX.x.toFixed(1)}, ${RAIN_BOX.y.toFixed(1)}, ${RAIN_BOX.z.toFixed(1)});
         float fall = mod(position.y * box.y + uTime * aSpeed, box.y);
         vec3 p;
-        p.x = mod(position.x * box.x + uTime * 4.2 + fall * 0.22, box.x);
-        p.z = mod(position.z * box.z + uTime * 1.7, box.z);
+        p.x = mod(position.x * box.x + uTime * (4.2 + uWind * uWindDir.x * 5.0) + fall * 0.22, box.x);
+        p.z = mod(position.z * box.z + uTime * (1.7 + uWind * uWindDir.y * 5.0), box.z);
         p.y = box.y - fall;
         vec3 world = uCenter + p - vec3(box.x * 0.5, box.y * 0.64, box.z * 0.5);
         vec3 render = world - vec3(uOrigin.x, 0.0, uOrigin.y);
@@ -196,6 +209,100 @@ export function createWeather(scene, terrain, shared = defaultShared, options = 
     fireflyGeometry.attributes.position.needsUpdate = true;
     fireflyGeometry.attributes.aPhase.needsUpdate = true;
   }
+
+  /* ------------------------------------------------------------------ */
+  /* Snow — opt-in, directional, wind-driven fall (NOT ambient noise)   */
+  /* ------------------------------------------------------------------ */
+
+  const snowPositions = new Float32Array(SNOW_CAPACITY * 3);
+  const snowSpeeds = new Float32Array(SNOW_CAPACITY);
+  const snowSizes = new Float32Array(SNOW_CAPACITY);
+  const snowPhases = new Float32Array(SNOW_CAPACITY);
+  for (let i = 0; i < SNOW_CAPACITY; i++) {
+    snowPositions[i * 3] = rng();
+    snowPositions[i * 3 + 1] = rng();
+    snowPositions[i * 3 + 2] = rng();
+    snowSpeeds[i] = 2.2 + rng() * 2.6;   // gentle, drifting fall
+    snowSizes[i] = 0.22 + rng() * 0.24;
+    snowPhases[i] = rng() * Math.PI * 2;
+  }
+  const snowGeometry = new THREE.BufferGeometry();
+  snowGeometry.setAttribute('position', new THREE.BufferAttribute(snowPositions, 3));
+  snowGeometry.setAttribute('aSpeed', new THREE.BufferAttribute(snowSpeeds, 1));
+  snowGeometry.setAttribute('aSize', new THREE.BufferAttribute(snowSizes, 1));
+  snowGeometry.setAttribute('aPhase', new THREE.BufferAttribute(snowPhases, 1));
+  snowGeometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e9);
+  const snowUniforms = {
+    uTime: shared.uTime,
+    uSnow: { value: 0 },
+    uPointScale: { value: 600 },
+    uCenter: { value: new THREE.Vector3() },
+    uOrigin: shared.uOrigin,
+    uWind: shared.uWind,
+    uWindDir: windDirUniform(shared, 'uWindDir')
+  };
+  const snowMaterial = new THREE.ShaderMaterial({
+    uniforms: snowUniforms,
+    vertexShader: /* glsl */ `
+      precision highp float;
+      attribute float aSpeed;
+      attribute float aSize;
+      attribute float aPhase;
+      uniform float uTime, uSnow, uPointScale, uWind;
+      uniform vec3 uCenter;
+      uniform vec2 uOrigin, uWindDir;
+      varying float vFade;
+      void main() {
+        vec3 box = vec3(${SNOW_BOX.x.toFixed(1)}, ${SNOW_BOX.y.toFixed(1)}, ${SNOW_BOX.z.toFixed(1)});
+        // Wind pushes the fall sideways; a soft sinus flutter keeps it organic
+        // instead of screen-space dots. Everything wraps inside the box.
+        float fall = mod(position.y * box.y + uTime * aSpeed, box.y);
+        vec3 p;
+        p.x = mod(position.x * box.x + uTime * uWind * uWindDir.x * 5.0 + sin(uTime * 0.7 + aPhase) * 1.6, box.x);
+        p.z = mod(position.z * box.z + uTime * uWind * uWindDir.y * 5.0 + cos(uTime * 0.6 + aPhase * 1.3) * 1.6, box.z);
+        p.y = box.y - fall;
+        vec3 world = uCenter + p - vec3(box.x * 0.5, box.y * 0.72, box.z * 0.5);
+        vec3 render = world - vec3(uOrigin.x, 0.0, uOrigin.y);
+        vec4 mv = viewMatrix * vec4(render, 1.0);
+        float dist = length(mv.xyz);
+        gl_Position = projectionMatrix * mv;
+        gl_PointSize = clamp(uPointScale * aSize / max(dist, 1.0), 1.0, 20.0);
+        float drift = 0.5 + 0.5 * sin(uTime * 1.3 + aPhase * 2.7);
+        vFade = uSnow * drift * smoothstep(0.6, 2.4, dist) * (1.0 - smoothstep(26.0, 46.0, dist));
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      precision highp float;
+      uniform vec2 uWindDir;
+      uniform float uWind;
+      varying float vFade;
+      void main() {
+        vec2 p = gl_PointCoord * 2.0 - 1.0;
+        // Elongate the flake along fall + wind, so snow reads as directional.
+        vec2 dir = normalize(vec2(uWindDir.x * uWind * 0.4, -1.0));
+        float along = dot(p, dir);
+        float across = dot(p, vec2(-dir.y, dir.x));
+        float rr2 = across * across * 1.7 + along * along * 0.55;
+        if (rr2 > 1.0) discard;
+        float glow = exp(-rr2 * 3.0) * (1.0 - smoothstep(0.55, 1.0, sqrt(rr2)));
+        float alpha = glow * vFade * 0.5;
+        if (alpha < 0.003) discard;
+        gl_FragColor = vec4(vec3(0.86, 0.9, 1.0) * alpha, 1.0);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    blending: THREE.AdditiveBlending,
+    fog: false
+  });
+  const snowPoints = new THREE.Points(snowGeometry, snowMaterial);
+  snowPoints.frustumCulled = false;
+  snowPoints.renderOrder = 42;
+  snowPoints.visible = false;
+  group.add(snowPoints);
+  let snowCount = SNOW_COUNTS.medium;
+  snowGeometry.setDrawRange(0, snowCount);
 
   /* ------------------------------------------------------------------ */
   /* Lightning                                                          */
@@ -340,19 +447,33 @@ export function createWeather(scene, terrain, shared = defaultShared, options = 
   }
 
   /* ------------------------------------------------------------------ */
-  /* Public update / quality                                            */
+  /* Public update / quality / per-effect overrides                     */
   /* ------------------------------------------------------------------ */
+
+  // null = follow the mood; a number = explicit override (0..1).
+  let rainOverride = null;
+  let fireflyOverride = null;
+  let snowOverride = null;
 
   function setQuality(key) {
     rainCount = RAIN_COUNTS[key] ?? RAIN_COUNTS.medium;
     rainGeometry.setDrawRange(0, rainCount);
     fireflyCount = FIREFLY_COUNTS[key] ?? FIREFLY_COUNTS.medium;
     fireflyGeometry.setDrawRange(0, fireflyCount);
+    snowCount = SNOW_COUNTS[key] ?? SNOW_COUNTS.medium;
+    snowGeometry.setDrawRange(0, snowCount);
   }
 
+  /* Explicit per-effect levels. These override the mood until cleared. */
+  function setRain(level) { rainOverride = clamp(level, 0, 1); }
+  function setFireflies(level) { fireflyOverride = clamp(level, 0, 1); }
+  function setSnow(level) { snowOverride = clamp(level, 0, 1); }
+  function clearOverrides() { rainOverride = fireflyOverride = snowOverride = null; }
+
   function update(dt, camera, cameraAbs, player, mood, time, viewHeight = 720) {
-    const rainLevel = clamp(mood?.rain ?? 0, 0, 1);
-    const fireflyLevel = clamp(mood?.fireflies ?? 0, 0, 1);
+    const rainLevel = clamp(rainOverride != null ? rainOverride : (mood?.rain ?? 0), 0, 1);
+    const fireflyLevel = clamp(fireflyOverride != null ? fireflyOverride : (mood?.fireflies ?? 0), 0, 1);
+    const snowLevel = clamp(snowOverride != null ? snowOverride : (mood?.snow ?? 0), 0, 1);
     const halfFov = THREE.MathUtils.degToRad(camera.fov * 0.5);
     const pointScale = Math.max(2, viewHeight) / (2 * Math.tan(halfFov));
 
@@ -369,17 +490,41 @@ export function createWeather(scene, terrain, shared = defaultShared, options = 
       if (moved) seedFireflies(player.x, player.z);
     }
 
+    snowUniforms.uCenter.value.copy(cameraAbs);
+    snowUniforms.uSnow.value = snowLevel;
+    snowUniforms.uPointScale.value = pointScale * 0.9;
+    snowPoints.visible = snowLevel > 0.01;
+
     updateFlash(dt);
     void time;
+  }
+
+  function dispose() {
+    if (scene && typeof scene.remove === 'function') scene.remove(group);
+    const free = (obj) => {
+      if (!obj) return;
+      if (obj.geometry) obj.geometry.dispose();
+      if (obj.material) obj.material.dispose();
+    };
+    free(rainPoints);
+    free(fireflyPoints);
+    free(snowPoints);
+    free(bolt);
   }
 
   return {
     update,
     strike,
     setQuality,
+    setRain,
+    setFireflies,
+    setSnow,
+    clearOverrides,
+    dispose,
     group,
     rainPoints,
     fireflyPoints,
+    snowPoints,
     bolt,
     get flash() { return flash; },
     get strikes() { return strikes; },
@@ -387,7 +532,9 @@ export function createWeather(scene, terrain, shared = defaultShared, options = 
     get flashAge() { return strikeAge; },
     get rainVisible() { return rainPoints.visible; },
     get firefliesVisible() { return fireflyPoints.visible; },
+    get snowVisible() { return snowPoints.visible; },
     get rainCount() { return rainCount; },
-    get fireflyCount() { return fireflyCount; }
+    get fireflyCount() { return fireflyCount; },
+    get snowCount() { return snowCount; }
   };
 }

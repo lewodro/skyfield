@@ -1,27 +1,24 @@
 /*
- * Position-based / Verlet cloth for the traveller's cape (and robe hem).
+ * Position-based / Verlet cloth for the traveller's cape and robe hem.
  *
- * Dependency-free aside from three.js (for the mesh) and noise.js. Runs on the
- * CPU: a modest grid (~8 x 14) integrated with Verlet integration, distance +
- * bending constraints solved over a few iterations, plus a simple body
- * collision approximation so the fabric doesn't clip the torso / head / legs.
+ * Runs on the CPU in *body-local* space (the cloth mesh is a child of the
+ * body group), so leaning, banking and yawing feed the cloth naturally
+ * through the body quaternion. Each frame the world-space forces — gravity,
+ * ambient wind (shared.uWindDir + shared.uWind), apparent wind from the
+ * traveller's own velocity and acceleration — are transformed into body-local
+ * space and integrated with Verlet integration, distance + bending
+ * constraints, body-capsule collisions and velocity-dependent aerodynamics
+ * (pressure drag along the local normal + tangential skin friction).
  *
- * The cloth simulates in *body-local* space: the mesh is a child of the body
- * group, its top row is pinned to the shoulders, and every force (gravity,
- * wind, inertia) is transformed world -> local through the body's world
- * quaternion once per frame. That way leaning, banking and yawing all feed
- * the cloth naturally.
- *
- * Reusable: createClothCape() and createClothHem() both wrap the same
- * VerletCloth core and share a fabric ShaderMaterial (Fresnel rim, sheen,
- * fold AO, translucency, roughness variation, fog).
+ * Stable, allocation-free hot path: a fixed-timestep accumulator with
+ * multiple substeps; every scratch buffer is pre-allocated.
  */
 
 import * as THREE from 'three';
 import { FOG_GLSL } from './glsl.js';
 import { clamp, fbm2 } from './noise.js';
 
-const GROUND_Y = 0.03; // keep fabric from clipping through the floor
+const GROUND_Y = 0.0; // keep fabric from clipping through the floor
 
 /* ------------------------------------------------------------------------- */
 /* Verlet core                                                               */
@@ -32,7 +29,6 @@ class VerletCloth {
     this.count = positions.length / 3;
     this.p = new Float32Array(positions);
     this.prev = new Float32Array(positions);
-    this.pinned = pinned;
     this.pin = new Uint8Array(this.count);
     for (let i = 0; i < pinned.length; i++) this.pin[pinned[i]] = 1;
     this.structural = structural;
@@ -43,7 +39,12 @@ class VerletCloth {
     this.damping = opts.damping ?? 0.985;
   }
 
-  /* Integrate positions from per-point accelerations, then solve constraints. */
+  /* Move a pinned point (and its history) to a target — rigid attachment. */
+  setPin(i, x, y, z) {
+    this.p[i * 3] = x; this.p[i * 3 + 1] = y; this.p[i * 3 + 2] = z;
+    this.prev[i * 3] = x; this.prev[i * 3 + 1] = y; this.prev[i * 3 + 2] = z;
+  }
+
   simulate(dt, accel) {
     const dt2 = dt * dt;
     const { p, prev, pin, damping } = this;
@@ -63,7 +64,6 @@ class VerletCloth {
     }
   }
 
-  /* Solve one distance constraint [i, j, restLen] (pinned points stay put). */
   solve(c, stiffness) {
     const i = c[0], j = c[1], rest = c[2];
     const pi = this.pin[i], pj = this.pin[j];
@@ -76,14 +76,12 @@ class VerletCloth {
     let d = Math.sqrt(dx * dx + dy * dy + dz * dz);
     if (d < 1e-6) d = 1e-6;
     const w = 1 / ((pi ? 0 : 1) + (pj ? 0 : 1));
-    const nx = (dx / d) * (d - rest) * stiffness * w;
-    const ny = (dy / d) * (d - rest) * stiffness * w;
-    const nz = (dz / d) * (d - rest) * stiffness * w;
-    if (!pi) { this.p[ix] += nx; this.p[iy] += ny; this.p[iz] += nz; }
-    if (!pj) { this.p[jx] -= nx; this.p[jy] -= ny; this.p[jz] -= nz; }
+    const s = (d - rest) * stiffness * w / d;
+    if (!pi) { this.p[ix] += dx * s; this.p[iy] += dy * s; this.p[iz] += dz * s; }
+    if (!pj) { this.p[jx] -= dx * s; this.p[jy] -= dy * s; this.p[jz] -= dz * s; }
   }
 
-  /* Push points out of simple sphere / vertical-capsule collision shapes. */
+  /* Push points out of sphere / capsule collision shapes. */
   collide(shapes) {
     for (let i = 0; i < this.count; i++) {
       if (this.pin[i]) continue;
@@ -172,28 +170,17 @@ function createFabricMaterial(shared, opts = {}) {
         if (!gl_FrontFacing) n = -n;
         vec3 viewDir = normalize(vView);
         vec3 halfV = normalize(viewDir + uSunDir);
-
         float ndl = max(dot(n, uSunDir), 0.0);
         float translucency = pow(max(dot(-viewDir, uSunDir), 0.0), 2.2);
-
         vec3 ambient = uAmbientColor * (uAmbient * 0.6);
         vec3 sun = uSunColor * uSunIntensity * (ndl * 0.42 + translucency * 0.30 + 0.06);
-
-        // Fold AO darkens valleys and narrows the sheen.
         float foldDark = mix(1.0, 0.80, vFold);
         vec3 col = vColor * (ambient + sun) * foldDark;
-
-        // Fresnel rim picks out back-lit edges.
         float fres = pow(1.0 - abs(dot(n, viewDir)), 2.2);
         col += uSunColor * uSunIntensity * fres * uFresnel * mix(0.45, 1.0, vFold);
-
-        // Cloth sheen (micro-highlight), roughness varies along the folds.
         float sheen = pow(max(dot(n, halfV), 0.0), mix(6.0, 26.0, uRoughness));
         col += uSunColor * uSunIntensity * sheen * uSheen * (0.25 + 0.75 * vFold);
-
-        // Warm amber glow toward the hem.
         col += vColor * vT * vT * uTipGlow * (0.4 + 0.6 * uAmbient);
-
         col = mix(col, uFogColor, vFog);
         gl_FragColor = vec4(col, 1.0);
       }
@@ -214,7 +201,6 @@ function buildGrid(cols, rows) {
   const folds = new Float32Array(count);
   const uv = new Float32Array(count * 2);
   const indices = [];
-
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
       const i = r * cols + c;
@@ -224,14 +210,10 @@ function buildGrid(cols, rows) {
   }
   for (let r = 0; r < rows - 1; r++) {
     for (let c = 0; c < cols - 1; c++) {
-      const a = r * cols + c;
-      const b = a + 1;
-      const d = a + cols;
-      const e = d + 1;
+      const a = r * cols + c, b = a + 1, d = a + cols, e = d + 1;
       indices.push(a, d, b, b, d, e);
     }
   }
-
   const structural = [];
   const bending = [];
   for (let r = 0; r < rows; r++) {
@@ -243,7 +225,6 @@ function buildGrid(cols, rows) {
       if (r < rows - 2) bending.push([i, i + cols * 2, 0]);
     }
   }
-
   return { count, positions, colors, folds, uv, indices, structural, bending };
 }
 
@@ -254,7 +235,6 @@ function buildRing(segments, rows) {
   const folds = new Float32Array(count);
   const uv = new Float32Array(count * 2);
   const indices = [];
-
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < segments; c++) {
       const i = r * segments + c;
@@ -271,7 +251,6 @@ function buildRing(segments, rows) {
       indices.push(a, d, b, b, d, e);
     }
   }
-
   const structural = [];
   const bending = [];
   for (let r = 0; r < rows; r++) {
@@ -283,11 +262,9 @@ function buildRing(segments, rows) {
       if (r < rows - 2) bending.push([i, i + segments * 2, 0]);
     }
   }
-
   return { count, positions, colors, folds, uv, indices, structural, bending };
 }
 
-/* Resolve rest lengths from the initial positions. */
 function resolveRest(structural, positions) {
   for (let k = 0; k < structural.length; k++) {
     const c = structural[k];
@@ -299,48 +276,62 @@ function resolveRest(structural, positions) {
   }
 }
 
-/* Recompute vertex normals for a regular grid / ring of known topology. */
-function computeNormals(geometry, positions, cols, rows, wrap) {
+/* ------------------------------------------------------------------------- */
+/* Per-vertex normals (regular grid or ring)                                  */
+/* ------------------------------------------------------------------------- */
+
+const _norms = new Float32Array(4096 * 3);
+
+function computeGridNormals(p, cols, rows, wrap) {
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const i = r * cols + c;
+      const cl = c === 0 ? (wrap ? cols - 1 : 0) : c - 1;
+      const cr = c === cols - 1 ? (wrap ? 0 : cols - 1) : c + 1;
+      const ru = Math.max(0, r - 1), rd = Math.min(rows - 1, r + 1);
+      const L = (r * cols + cl) * 3, R = (r * cols + cr) * 3;
+      const U = (ru * cols + c) * 3, D = (rd * cols + c) * 3;
+      const ux = p[R] - p[L], uy = p[R + 1] - p[L + 1], uz = p[R + 2] - p[L + 2];
+      const vx = p[D] - p[U], vy = p[D + 1] - p[U + 1], vz = p[D + 2] - p[U + 2];
+      let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      const len = Math.hypot(nx, ny, nz) || 1;
+      _norms[i * 3] = nx / len; _norms[i * 3 + 1] = ny / len; _norms[i * 3 + 2] = nz / len;
+    }
+  }
+  return _norms;
+}
+
+function computeGridVertexNormals(geometry, p, cols, rows, wrap) {
   const normals = geometry.attributes.normal.array;
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
       const i = r * cols + c;
       const cl = c === 0 ? (wrap ? cols - 1 : 0) : c - 1;
       const cr = c === cols - 1 ? (wrap ? 0 : cols - 1) : c + 1;
-      const ru = Math.max(0, r - 1);
-      const rd = Math.min(rows - 1, r + 1);
-      const L = (r * cols + cl) * 3;
-      const R = (r * cols + cr) * 3;
-      const U = (ru * cols + c) * 3;
-      const D = (rd * cols + c) * 3;
-      const ux = positions[R] - positions[L];
-      const uy = positions[R + 1] - positions[L + 1];
-      const uz = positions[R + 2] - positions[L + 2];
-      const vx = positions[D] - positions[U];
-      const vy = positions[D + 1] - positions[U + 1];
-      const vz = positions[D + 2] - positions[U + 2];
-      let nx = uy * vz - uz * vy;
-      let ny = uz * vx - ux * vz;
-      let nz = ux * vy - uy * vx;
+      const ru = Math.max(0, r - 1), rd = Math.min(rows - 1, r + 1);
+      const L = (r * cols + cl) * 3, R = (r * cols + cr) * 3;
+      const U = (ru * cols + c) * 3, D = (rd * cols + c) * 3;
+      const ux = p[R] - p[L], uy = p[R + 1] - p[L + 1], uz = p[R + 2] - p[L + 2];
+      const vx = p[D] - p[U], vy = p[D + 1] - p[U + 1], vz = p[D + 2] - p[U + 2];
+      let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
       const len = Math.hypot(nx, ny, nz) || 1;
-      normals[i * 3] = nx / len;
-      normals[i * 3 + 1] = ny / len;
-      normals[i * 3 + 2] = nz / len;
+      normals[i * 3] = nx / len; normals[i * 3 + 1] = ny / len; normals[i * 3 + 2] = nz / len;
     }
   }
   geometry.attributes.normal.needsUpdate = true;
 }
 
 /* ------------------------------------------------------------------------- */
-/* Shared per-frame force assembly (world -> local)                           */
+/* Force assembly (world -> body-local), with wind + aerodynamics             */
 /* ------------------------------------------------------------------------- */
 
 const _inv = new THREE.Quaternion();
 const _grav = new THREE.Vector3();
 const _wind = new THREE.Vector3();
 const _acc = new THREE.Vector3();
+const _wv = new THREE.Vector3();
 
-function assembleForces(sim, accel, env, time, flutterBias) {
+function assembleForces(sim, accel, env, time, norms, cols, rows, wrap, aero) {
   const bodyQuat = env.bodyQuat;
   const velocity = env.velocity;
   const acceleration = env.acceleration;
@@ -350,19 +341,25 @@ function assembleForces(sim, accel, env, time, flutterBias) {
   const flutter = env.flutter ?? 0;
   const gravity = env.gravity ?? 9.2;
   const inertia = env.inertia ?? 1.0;
+  const pressure = aero.pressure ?? 0.5;
+  const skinFriction = aero.skinFriction ?? 1.2;
 
   _inv.copy(bodyQuat).invert();
   _grav.set(0, -gravity, 0).applyQuaternion(_inv);
-  _wind.copy(velocity).multiplyScalar(-1);
+
+  // Ambient + apparent wind, in world space.
+  const wDir = env.windDir;   // THREE.Vector2 (world XZ)
+  const wMag = env.windMag ?? 0;
+  _wv.set(wDir ? wDir.x : 0, 0, wDir ? wDir.y : 0).multiplyScalar(wMag);
+  _wind.copy(velocity).multiplyScalar(-1).add(_wv);
   if (env.wind) _wind.add(env.wind);
   _wind.applyQuaternion(_inv);
+
   if (acceleration) {
     _acc.copy(acceleration).multiplyScalar(-inertia).applyQuaternion(_inv);
   } else {
     _acc.set(0, 0, 0);
   }
-  // Clamp inertia so a single-frame velocity spike (e.g. a landing) can't
-  // fling the cloth.
   const maxInertia = env.maxAccel ?? 40;
   const aLen = _acc.length();
   if (aLen > maxInertia) _acc.multiplyScalar(maxInertia / aLen);
@@ -370,21 +367,39 @@ function assembleForces(sim, accel, env, time, flutterBias) {
   const maxA = env.maxAccel ?? 60;
   const p = sim.p, prev = sim.prev;
   const invDt = 1 / Math.max(env.dt ?? 0.016, 1e-4);
+
   for (let i = 0; i < sim.count; i++) {
     const ix = i * 3, iy = ix + 1, iz = ix + 2;
-    const n1 = fbm2(p[ix] * 1.5 + time * 1.1, p[iy] * 0.8 + time * 0.7, 3, 2, 0.5, 11);
-    const n2 = fbm2(p[iz] * 1.5 - time * 0.9, p[iy] * 1.1 + time * 1.3, 3, 2, 0.5, 23);
+    const n1 = fbm2(p[ix] * 1.3 + time * 1.1, p[iy] * 0.7 + time * 0.7, 2, 2, 0.5, 11);
     const gust = (n1 - 0.5) * 2.0 * turbulence;
-    const gustY = (n2 - 0.5) * 2.0 * turbulence * 0.6;
-    const wobble = Math.sin(time * (5.0 + flutterBias) + i * 1.7) * flutter;
+    const wobble = Math.sin(time * (5.0 + 1.5) + i * 1.7) * flutter;
 
     const vx = (p[ix] - prev[ix]) * invDt;
     const vy = (p[iy] - prev[iy]) * invDt;
     const vz = (p[iz] - prev[iz]) * invDt;
 
-    let ax = _grav.x + (_wind.x + gust + wobble - vx) * drag + _acc.x;
-    let ay = _grav.y + (_wind.y + gustY - vy) * drag + _acc.y + lift;
-    let az = _grav.z + (_wind.z + gust * 0.7 - vz) * drag + _acc.z - lift * 0.6;
+    // Relative airflow against the particle (body-local).
+    let rx = _wind.x - vx;
+    let ry = _wind.y - vy;
+    let rz = _wind.z - vz;
+
+    // Aerodynamics: pressure drag along the surface normal + tangential drag.
+    const nx = norms[ix], ny = norms[iy], nz = norms[iz];
+    const along = rx * nx + ry * ny + rz * nz;      // airflow through the cloth
+    let ax = _grav.x + _acc.x;
+    let ay = _grav.y + _acc.y + lift;
+    let az = _grav.z + _acc.z;
+    if (along > 0) {
+      // Wind blows against the cloth's front face: push it along the normal.
+      const f = along * along * pressure;
+      ax += nx * f; ay += ny * f; az += nz * f;
+    }
+    // Tangential skin friction (velocity damping along the cloth plane).
+    const tx = rx - nx * along, ty = ry - ny * along, tz = rz - nz * along;
+    ax += tx * skinFriction + gust;
+    ay += ty * skinFriction + wobble;
+    az += tz * skinFriction;
+
     if (ax > maxA) ax = maxA; else if (ax < -maxA) ax = -maxA;
     if (ay > maxA) ay = maxA; else if (ay < -maxA) ay = -maxA;
     if (az > maxA) az = maxA; else if (az < -maxA) az = -maxA;
@@ -396,8 +411,8 @@ function assembleForces(sim, accel, env, time, flutterBias) {
 /* Cape                                                                      */
 /* ------------------------------------------------------------------------- */
 
-const CAPE_COLS = 8;
-const CAPE_ROWS = 14;
+const CAPE_COLS = 12;
+const CAPE_ROWS = 20;
 
 function capeColors(count, cols, rows, folds) {
   const colors = new Float32Array(count * 3);
@@ -418,7 +433,7 @@ function capeColors(count, cols, rows, folds) {
         const k = (t - 0.45) / 0.55;
         col = [mix(c1[0], c2[0], k), mix(c1[1], c2[1], k), mix(c1[2], c2[2], k)];
       }
-      const fold = fbm2(u * 4.0 + 1.3, t * 6.0 + 2.1, 3, 2, 0.5, 5) * 0.8 + Math.abs(Math.sin(u * Math.PI * 3)) * 0.2;
+      const fold = fbm2(u * 4.0 + 1.3, t * 6.0 + 2.1, 2, 2, 0.5, 5) * 0.8 + Math.abs(Math.sin(u * Math.PI * 3)) * 0.2;
       folds[i] = clamp(fold, 0, 1);
       colors[i * 3] = col[0];
       colors[i * 3 + 1] = col[1];
@@ -433,18 +448,16 @@ export function createClothCape(shared, opts = {}) {
   const rows = opts.rows ?? CAPE_ROWS;
   const grid = buildGrid(cols, rows);
 
-  // Rest shape: a curved sheet falling from the shoulder line, flaring and
-  // wrapping slightly around the back as it descends.
   const positions = grid.positions;
   for (let r = 0; r < rows; r++) {
     const t = r / (rows - 1);
     for (let c = 0; c < cols; c++) {
       const u = c / (cols - 1);
-      const halfW = 0.16 + t * 0.34;
+      const halfW = 0.17 + t * 0.36;
       const i = (r * cols + c) * 3;
       positions[i] = (u - 0.5) * 2 * halfW;
-      positions[i + 1] = 1.30 - t * 1.15 + t * t * 0.07;
-      positions[i + 2] = -0.13 - t * 0.50 - (0.5 - Math.abs(u - 0.5)) * 0.22 * t;
+      positions[i + 1] = 1.29 - t * 1.16 + t * t * 0.06;
+      positions[i + 2] = -0.09 - t * 0.52 - (0.5 - Math.abs(u - 0.5)) * 0.24 * t;
     }
   }
   resolveRest(grid.structural, positions);
@@ -459,10 +472,7 @@ export function createClothCape(shared, opts = {}) {
   geometry.setIndex(grid.indices);
 
   const material = createFabricMaterial(shared, {
-    sheen: 0.4,
-    roughness: 0.5,
-    fresnel: 0.24,
-    tipGlow: 0.22
+    sheen: 0.4, roughness: 0.5, fresnel: 0.24, tipGlow: 0.22
   });
   const mesh = new THREE.Mesh(geometry, material);
   mesh.frustumCulled = false;
@@ -470,15 +480,12 @@ export function createClothCape(shared, opts = {}) {
   const pinned = [];
   for (let c = 0; c < cols; c++) pinned.push(c);
   const sim = new VerletCloth(positions, pinned, grid.structural, grid.bending, {
-    stiffness: 0.9,
-    bendStiffness: 0.55,
-    iterations: 3,
-    damping: 0.985
+    stiffness: 0.92, bendStiffness: 0.5, iterations: 3, damping: 0.985
   });
 
   const shapes = [
-    { type: 'capsule', x: 0, z: 0, y0: 0.3, y1: 1.2, r: 0.17 },
-    { type: 'sphere', x: 0, y: 1.32, z: -0.02, r: 0.16 }
+    { type: 'capsule', x: 0, z: 0, y0: 0.4, y1: 1.15, r: 0.17 },
+    { type: 'sphere', x: 0, y: 1.3, z: -0.02, r: 0.16 }
   ];
 
   const accel = new Float32Array(grid.count * 3);
@@ -486,14 +493,28 @@ export function createClothCape(shared, opts = {}) {
   function update(dt, env) {
     dt = clamp(dt, 0, 0.033);
     const time = env.time ?? 0;
-    assembleForces(sim, accel, env, time, 1.5);
+
+    // Anchor the top row to the cloak-anchor bones (body-local positions).
+    if (env.anchors) {
+      for (let c = 0; c < cols; c++) {
+        sim.setPin(c, env.anchors[c * 3], env.anchors[c * 3 + 1], env.anchors[c * 3 + 2]);
+      }
+    }
+
+    computeGridNormals(sim.p, cols, rows, false);
+    assembleForces(sim, accel, env, time, _norms, cols, rows, false, {
+      pressure: env.pressure ?? 0.55,
+      skinFriction: env.skinFriction ?? 1.4
+    });
+
     const sub = dt > 0.018 ? 2 : 1;
     const sdt = dt / sub;
     for (let s = 0; s < sub; s++) sim.simulate(sdt, accel);
     sim.collide(shapes);
+
     geometry.attributes.position.array.set(sim.p);
     geometry.attributes.position.needsUpdate = true;
-    computeNormals(geometry, sim.p, cols, rows, false);
+    computeGridVertexNormals(geometry, sim.p, cols, rows, false);
   }
 
   return { mesh, sim, update };
@@ -503,7 +524,7 @@ export function createClothCape(shared, opts = {}) {
 /* Robe hem (a short skirt ring that sways around the legs)                   */
 /* ------------------------------------------------------------------------- */
 
-const HEM_SEGMENTS = 16;
+const HEM_SEGMENTS = 24;
 const HEM_ROWS = 3;
 
 export function createClothHem(shared, opts = {}) {
@@ -512,12 +533,12 @@ export function createClothHem(shared, opts = {}) {
   const ring = buildRing(segments, rows);
 
   const positions = ring.positions;
-  const topY = opts.topY ?? 0.46;
-  const radius = opts.radius ?? 0.33;
+  const topY = opts.topY ?? 0.52;
+  const radius = opts.radius ?? 0.30;
   for (let r = 0; r < rows; r++) {
     const t = r / (rows - 1);
-    const rr = radius * (1 + t * 0.14);
-    const yy = topY - t * 0.16;
+    const rr = radius * (1 + t * 0.16);
+    const yy = topY - t * 0.20;
     for (let c = 0; c < segments; c++) {
       const a = (c / segments) * Math.PI * 2;
       const i = (r * segments + c) * 3;
@@ -529,11 +550,10 @@ export function createClothHem(shared, opts = {}) {
   resolveRest(ring.structural, positions);
   resolveRest(ring.bending, positions);
 
-  // Robe-coloured hem (no gradient), with subtle fold variation.
   const colors = ring.colors;
   const base = [0.72, 0.62, 0.48];
   for (let i = 0; i < ring.count; i++) {
-    const fold = fbm2(ring.uv[i * 2] * 6.0 + 4.0, ring.uv[i * 2 + 1] * 5.0, 3, 2, 0.5, 31);
+    const fold = fbm2(ring.uv[i * 2] * 6.0 + 4.0, ring.uv[i * 2 + 1] * 5.0, 2, 2, 0.5, 31);
     ring.folds[i] = clamp(fold, 0, 1);
     const k = 0.9 + 0.1 * fold;
     colors[i * 3] = base[0] * k;
@@ -550,10 +570,7 @@ export function createClothHem(shared, opts = {}) {
   geometry.setIndex(ring.indices);
 
   const material = createFabricMaterial(shared, {
-    sheen: 0.2,
-    roughness: 0.7,
-    fresnel: 0.12,
-    tipGlow: 0.0
+    sheen: 0.2, roughness: 0.7, fresnel: 0.12, tipGlow: 0.0
   });
   const mesh = new THREE.Mesh(geometry, material);
   mesh.frustumCulled = false;
@@ -561,14 +578,11 @@ export function createClothHem(shared, opts = {}) {
   const pinned = [];
   for (let c = 0; c < segments; c++) pinned.push(c);
   const sim = new VerletCloth(positions, pinned, ring.structural, ring.bending, {
-    stiffness: 0.85,
-    bendStiffness: 0.4,
-    iterations: 3,
-    damping: 0.98
+    stiffness: 0.85, bendStiffness: 0.4, iterations: 3, damping: 0.98
   });
 
   const shapes = [
-    { type: 'capsule', x: 0, z: 0, y0: 0.2, y1: 0.9, r: 0.16 },
+    { type: 'capsule', x: 0, z: 0, y0: 0.2, y1: 0.9, r: 0.15 },
     { type: 'capsule', x: 0.11, z: 0, y0: 0.0, y1: 0.5, r: 0.09 },
     { type: 'capsule', x: -0.11, z: 0, y0: 0.0, y1: 0.5, r: 0.09 }
   ];
@@ -578,14 +592,18 @@ export function createClothHem(shared, opts = {}) {
   function update(dt, env) {
     dt = clamp(dt, 0, 0.033);
     const time = env.time ?? 0;
-    assembleForces(sim, accel, env, time, 0.8);
+    computeGridNormals(sim.p, segments, rows, true);
+    assembleForces(sim, accel, env, time, _norms, segments, rows, true, {
+      pressure: env.pressure ?? 0.3,
+      skinFriction: env.skinFriction ?? 1.8
+    });
     const sub = dt > 0.018 ? 2 : 1;
     const sdt = dt / sub;
     for (let s = 0; s < sub; s++) sim.simulate(sdt, accel);
     sim.collide(shapes);
     geometry.attributes.position.array.set(sim.p);
     geometry.attributes.position.needsUpdate = true;
-    computeNormals(geometry, sim.p, segments, rows, true);
+    computeGridVertexNormals(geometry, sim.p, segments, rows, true);
   }
 
   return { mesh, sim, update };

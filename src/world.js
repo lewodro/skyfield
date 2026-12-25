@@ -8,6 +8,19 @@ import { QUALITY } from './quality.js';
  * aggressive distance thinning in the shader. */
 const DETAIL = { minimal: 0.35, low: 0.5, medium: 0.72, high: 1.0 };
 
+/* Sparse halo of grass tiles beyond the dense ring, so the distance LOD fades
+ * out over real blades instead of stopping at a hard circle (§6.2). Halo tiles
+ * carry a fixed, much lower blade count (HALO_SCALE) so they never rebuild as
+ * the player moves within them. */
+const HALO = { minimal: 0, low: 1, medium: 1, high: 1 };
+const HALO_SCALE = 0.32;
+/* Deterministic per-tile density dither: each tile's blade/flower count is
+ * scaled 0.8..1.2 and the dense→halo boundary ring is coin-flipped per tile,
+ * so the transition reads as a natural meadow patchwork rather than a straight
+ * density line. Fixed in world space (depends only on tile coords), so it
+ * never rebuilds tiles as the player moves. */
+const DITHER_SALT = 50;
+
 /*
  * Streaming world: terrain chunks at three LODs plus a dense ring of grass
  * tiles. Everything is generated from the terrain seed; nothing is stored.
@@ -64,7 +77,7 @@ export function createTerrainMaterial(shared) {
         float midB = vnoise(vAbs.xz * 0.23 + 3.0) * 0.55 + vnoise(vAbs.xz * 0.50 - 9.0) * 0.45;
         float broad = vnoise(vAbs.xz * 0.031 + 5.0);
         float drift = vnoise(vAbs.xz * 0.013 + 3.0);
-        float detail = mix(0.25, 1.0, 1.0 - smoothstep(80.0, 320.0, dist));
+        float detail = mix(0.25, 1.0, 1.0 - smoothstep(28.0, 160.0, dist));
         vec3 detailCol = vColor * (0.70 + 0.52 * fine) * (0.82 + 0.24 * broad) * (0.86 + 0.26 * tuft);
         vec3 base = mix(vColor * (0.84 + 0.20 * broad), detailCol, detail);
         base *= mix(vec3(0.88, 1.08, 0.82), vec3(1.16, 1.06, 0.72), smoothstep(0.36, 0.68, midA));
@@ -73,7 +86,7 @@ export function createTerrainMaterial(shared) {
 
         // distant flower flecks, only strong where the ground is not rocky
         float fleck = smoothstep(0.935, 0.992, vnoise(vAbs.xz * 1.9 + 7.0));
-        float gentle = smoothstep(0.72, 0.95, n.y) * (1.0 - smoothstep(7.0, 30.0, dist) * 0.55);
+        float gentle = smoothstep(0.72, 0.95, n.y) * (1.0 - smoothstep(16.0, 70.0, dist) * 0.55);
         base = mix(base, vec3(0.92, 0.84, 0.62) * (0.72 + 0.3 * fine), fleck * gentle * 0.42);
 
         // slow cloud shadows drifting over the hills
@@ -224,7 +237,7 @@ export class World {
     this.terrainMaterial = createTerrainMaterial(shared);
     this.grassMaterials = createGrassMaterials(shared, interaction);
     this.grassMaterials.common.uDetail.value = DETAIL[quality] ?? DETAIL.medium;
-    this.stats = { chunks: 0, grassTiles: 0, blades: 0, pending: 0, built: 0, drawCalls: 0, triangles: 0 };
+    this.stats = { chunks: 0, grassTiles: 0, denseTiles: 0, haloTiles: 0, blades: 0, flowers: 0, pending: 0, built: 0, drawCalls: 0, triangles: 0 };
     this.lastChunkKey = '';
     this.lastGrassKey = '';
   }
@@ -296,18 +309,35 @@ export class World {
     if (grassKey !== this.lastGrassKey) {
       this.lastGrassKey = grassKey;
       const grassRadius = this.quality.grassRadius;
+      const haloRing = HALO[this.qualityKey] ?? 1;
+      const total = grassRadius + haloRing;
+      const haloBlades = Math.max(1, Math.round(this.quality.blades * HALO_SCALE));
+      const haloFlowers = Math.max(0, Math.round(this.quality.flowers * HALO_SCALE));
       const desired = new Map();
-      for (let dz = -grassRadius; dz <= grassRadius; dz++) {
-        for (let dx = -grassRadius; dx <= grassRadius; dx++) {
+      for (let dz = -total; dz <= total; dz++) {
+        for (let dx = -total; dx <= total; dx++) {
           const tx = gx + dx;
           const tz = gz + dz;
           const d = Math.max(Math.abs(dx), Math.abs(dz));
-          desired.set(this.chunkKey(tx, tz), { tx, tz, d, count: this.quality.blades });
+          const rnd = this.terrain.tileRandom(tx, tz, DITHER_SALT);
+          const dither = 0.8 + 0.4 * rnd();
+          // The ring exactly on the dense/halo boundary is coin-flipped so the
+          // transition is ragged, not a straight line.
+          let isHalo = d > grassRadius;
+          if (d === grassRadius && rnd() < 0.5) isHalo = true;
+          const bladeCount = Math.max(1, Math.round((isHalo ? haloBlades : this.quality.blades) * dither));
+          const flowerCount = Math.max(0, Math.round((isHalo ? haloFlowers : this.quality.flowers) * dither));
+          desired.set(this.chunkKey(tx, tz), {
+            tx, tz, d,
+            count: bladeCount,
+            flowers: flowerCount,
+            halo: isHalo
+          });
         }
       }
       for (const [key, tile] of this.grassTiles) {
         const want = desired.get(key);
-        if (!want || want.count !== tile.count) this._removeGrassTile(key);
+        if (!want || want.count !== tile.count || want.flowers !== tile.flowers) this._removeGrassTile(key);
       }
       const queue = [];
       for (const [key, want] of desired) {
@@ -357,8 +387,8 @@ export class World {
     meshes.push(bladeMesh);
 
     let flowers = 0;
-    if (this.quality.flowers > 0) {
-      const flowerGeometry = buildFlowerTile(this.terrain, job.tx, job.tz, this.quality.flowers);
+    if (job.flowers > 0) {
+      const flowerGeometry = buildFlowerTile(this.terrain, job.tx, job.tz, job.flowers);
       flowers = flowerGeometry.instanceCount;
       if (flowers > 0) {
         const flowerMesh = new THREE.Mesh(flowerGeometry, this.grassMaterials.flower);
@@ -370,7 +400,7 @@ export class World {
         flowerGeometry.dispose();
       }
     }
-    const tile = { key: job.key, tx: job.tx, tz: job.tz, count: job.count, meshes, blades, flowers };
+    const tile = { key: job.key, tx: job.tx, tz: job.tz, count: job.count, halo: !!job.halo, meshes, blades, flowers };
     tile.cy = this.terrain.heightAt(job.tx * GRASS_TILE + GRASS_TILE / 2, job.tz * GRASS_TILE + GRASS_TILE / 2);
     this.grassTiles.set(job.key, tile);
     this._setTileBounds(tile);
@@ -397,10 +427,14 @@ export class World {
    */
   update(playerX, playerZ, budgetMs = 6) {
     this._refreshDesired(playerX, playerZ);
-    // The shader thins blades toward the edge of the loaded ring, so tiles
-    // never have to be rebuilt when the player crosses a tile boundary.
+    // Continuous LOD (§6.2): blades stay full out to uDenseRadius and fade to
+    // nothing across the halo to uFieldRadius, so tiles never have to be
+    // rebuilt as the player crosses a tile boundary. The fade zone is always at
+    // least one tile wide so the shader's smoothstep stays well-defined.
+    const haloRing = HALO[this.qualityKey] ?? 1;
     this.grassMaterials.common.uFieldCenter.value.set(playerX, playerZ);
-    this.grassMaterials.common.uFieldRadius.value = this.quality.grassRadius * GRASS_TILE;
+    this.grassMaterials.common.uDenseRadius.value = this.quality.grassRadius * GRASS_TILE;
+    this.grassMaterials.common.uFieldRadius.value = (this.quality.grassRadius + Math.max(1, haloRing)) * GRASS_TILE;
     const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
     let built = 0;
@@ -424,10 +458,13 @@ export class World {
     let blades = 0;
     let flowers = 0;
     let drawCalls = 0;
+    let denseTiles = 0;
+    let haloTiles = 0;
     for (const tile of this.grassTiles.values()) {
       blades += tile.blades;
       flowers += tile.flowers;
       drawCalls += tile.meshes.length;
+      if (tile.halo) haloTiles++; else denseTiles++;
     }
     // Each blade ribbon is 3 triangles, each flower quad is 2.
     const triangles = blades * 3 + flowers * 2;
@@ -435,6 +472,8 @@ export class World {
     this.stats = {
       chunks: this.chunks.size,
       grassTiles: this.grassTiles.size,
+      denseTiles,
+      haloTiles,
       blades,
       flowers,
       pending,
@@ -448,10 +487,30 @@ export class World {
   /* Fraction of the initial neighbourhood that is ready. */
   progress() {
     const wantChunks = (this.quality.terrainRadius * 2 + 1) ** 2;
-    const wantGrass = (this.quality.grassRadius * 2 + 1) ** 2;
+    const haloRing = HALO[this.qualityKey] ?? 1;
+    const wantGrass = (this.quality.grassRadius * 2 + 1 + haloRing * 2) ** 2;
     const chunkPart = Math.min(1, this.chunks.size / wantChunks);
     const grassPart = Math.min(1, this.grassTiles.size / wantGrass);
     return Math.min(1, chunkPart * 0.45 + grassPart * 0.55);
+  }
+
+  /*
+   * Environment response for the souls milestone (§6.4). Optional — game.js /
+   * souls.js call this to "awaken" a patch of the field: grass inside `radius`
+   * shifts toward a warm luminous gold and wildflowers grow and brighten,
+   * animated by the game clock. Pure GPU uniform blend; no tile rebuilds.
+   *
+   *   world.awakenRegion(x, z, radius, strength)  -> region count
+   *   world.clearAwaken()                          -> void
+   *
+   * Up to 4 regions are remembered (ring buffer); `strength` is 0..1.
+   */
+  awakenRegion(x, z, radius, strength = 1) {
+    return this.grassMaterials.common.awakenRegion(x, z, radius, strength);
+  }
+
+  clearAwaken() {
+    this.grassMaterials.common.clearAwaken();
   }
 
   dispose() {

@@ -131,6 +131,33 @@ const PLAYER_GLSL = /* glsl */ `
   }
 `;
 
+/*
+ * Soul-awakened regions (spec §6.4). game.js / souls.js call
+ * `world.awakenRegion(x, z, radius, strength)` (or the equivalent
+ * `common.awakenRegion(...)`) to shift the grass toward a luminous tint and
+ * make nearby wildflowers bloom. Everything below is a pure GPU uniform blend:
+ * no per-blade CPU work, no tile rebuilds.
+ */
+const AWAKEN_COUNT = 4;
+const AWAKEN_GLSL = /* glsl */ `
+  uniform vec4 uAwaken[${AWAKEN_COUNT}];
+  uniform vec3 uAwakenColor;
+
+  float awakenGlow(vec2 xz) {
+    float s = 0.0;
+    for (int i = 0; i < ${AWAKEN_COUNT}; i++) {
+      vec4 w = uAwaken[i];
+      if (w.w <= 0.001) continue;
+      float d = length(xz - w.xy);
+      if (d >= w.z) continue;
+      float fall = 1.0 - smoothstep(0.0, 1.0, d / w.z);
+      float pulse = 0.80 + 0.20 * sin(uTime * 2.4 + float(i) * 1.7 + d * 0.7);
+      s = max(s, w.w * fall * pulse);
+    }
+    return clamp(s, 0.0, 1.0);
+  }
+`;
+
 export function createGrassMaterials(shared, interaction) {
   const splatA = { value: interaction.posTime };
   const splatB = { value: interaction.dirRadius };
@@ -145,7 +172,8 @@ export function createGrassMaterials(shared, interaction) {
     uTime: shared.uTime,
     uOrigin: shared.uOrigin,
     uFieldCenter: { value: new THREE.Vector2() },
-    uFieldRadius: { value: 48 },
+    uDenseRadius: { value: 48 },
+    uFieldRadius: { value: 64 },
     uDetail: { value: 0.7 },
     uSunDir: shared.uSunDir,
     uSunColor: shared.uSunColor,
@@ -156,6 +184,8 @@ export function createGrassMaterials(shared, interaction) {
     uFogDensity: shared.uFogDensity,
     uWindStrength: { value: 1 },
     uWindDir: { value: new THREE.Vector2(0.86, 0.32) },
+    uAwaken: { value: Array.from({ length: AWAKEN_COUNT }, () => new THREE.Vector4(0, 0, 0, 0)) },
+    uAwakenColor: { value: new THREE.Color(1.0, 0.95, 0.55) },
     uSplatA: splatA,
     uSplatB: splatB,
     uStiffness: { value: interaction.params.stiffness },
@@ -221,6 +251,33 @@ export function createGrassMaterials(shared, interaction) {
   }
   common.updatePlayer = updatePlayer;
 
+  let awakenCursor = 0;
+
+  /*
+   * Soul-milestone environment response (§6.4). Optional; safe to ignore.
+   *
+   *   common.awakenRegion(x, z, radius, strength)
+   *
+   * Records a region in a small GPU uniform ring (`uAwaken[4]`). Inside the
+   * radius, grass shifts toward `uAwakenColor` (a warm luminous gold) and
+   * wildflowers grow and brighten, both pulsing gently with the game clock.
+   * `strength` is 0..1; `radius` is metres. Call `common.clearAwaken()` to
+   * reset every region. Up to 4 regions are remembered; older ones are
+   * overwritten in ring order.
+   */
+  function awakenRegion(x, z, radius, strength = 1) {
+    const slot = common.uAwaken.value[awakenCursor % AWAKEN_COUNT];
+    slot.set(x, z, Math.max(0, radius), Math.max(0, Math.min(1, strength)));
+    awakenCursor += 1;
+    return awakenCursor;
+  }
+  function clearAwaken() {
+    for (const v of common.uAwaken.value) v.set(0, 0, 0, 0);
+    awakenCursor = 0;
+  }
+  common.awakenRegion = awakenRegion;
+  common.clearAwaken = clearAwaken;
+
   const grass = new THREE.ShaderMaterial({
     uniforms: common,
     vertexShader: /* glsl */ `
@@ -231,7 +288,7 @@ export function createGrassMaterials(shared, interaction) {
       attribute vec3 aRoot;
       attribute vec3 aTip;
       attribute float aV;
-      uniform float uTime, uWindStrength, uSunIntensity, uAmbient, uFieldRadius, uDetail;
+      uniform float uTime, uWindStrength, uSunIntensity, uAmbient, uDenseRadius, uFieldRadius, uDetail;
       uniform vec2 uOrigin, uWindDir, uFieldCenter;
       uniform vec3 uSunDir, uSunColor, uAmbientColor;
       varying vec3 vColor;
@@ -239,14 +296,17 @@ export function createGrassMaterials(shared, interaction) {
       ${SPLAT_GLSL}
       ${WIND_GLSL}
       ${PLAYER_GLSL}
+      ${AWAKEN_GLSL}
       ${FOG_GLSL}
       void main() {
-        // Distance LOD: fade the ring edge, thin far blades by a per-blade hash
-        // (aParams2.w), and skip everything past the loaded ring.
+        // Continuous distance LOD (§6.2): full blades inside uDenseRadius, then
+        // a smooth shrink/thin/desaturate across the halo until blades merge
+        // into the terrain detail at uFieldRadius. No hard ring, no flat gap.
         float ring = length(aOffset.xz - uFieldCenter);
-        float fade = 1.0 - smoothstep(uFieldRadius * 0.42, uFieldRadius * 0.92, ring);
-        float thin = smoothstep(uFieldRadius * 0.55, uFieldRadius * 0.95, ring);
-        if (fade < 0.02 || aParams2.w < thin * (0.85 - 0.5 * uDetail)) {
+        float edge = smoothstep(uDenseRadius, uFieldRadius, ring);
+        float fade = 1.0 - edge;
+        float thin = edge * (0.85 - 0.40 * uDetail);
+        if (fade < 0.01 || aParams2.w < thin) {
           vColor = vec3(0.0);
           vFog = 1.0;
           gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -254,7 +314,7 @@ export function createGrassMaterials(shared, interaction) {
         }
 
         float v = aV;
-        float height = aParams.x * (0.45 + 0.55 * fade);
+        float height = aParams.x * fade;
         float width  = aParams.y * (0.55 + 0.45 * fade);
         float phase = aParams.z;
         float yaw = aParams.w;
@@ -301,15 +361,22 @@ export function createGrassMaterials(shared, interaction) {
         vec3 color = mix(aRoot, aTip, pow(v, 0.8));
         float tint = 0.82 + 0.18 * b + 0.08 * a + 0.14 * max(0.0, gust) * v * uWindStrength;
         color *= tint;
+        // Fade far blades toward their root (ground) tone as they shrink, so
+        // the halo merges seamlessly into the terrain texture (§6.2).
+        color = mix(color, aRoot, edge * 0.8);
 
         float ao = mix(0.54, 1.0, smoothstep(0.0, 0.55, v));
         vec3 ambient = uAmbientColor * (uAmbient * 0.72) * (0.60 + 0.40 * upness);
         float back = pow(max(dot(viewDir, uSunDir), 0.0), 2.2);
         vec3 sun = uSunColor * uSunIntensity * (diff * 0.36 + 0.08 + back * 0.62);
-        float exposure = 0.60 + 0.68 * shade;
+        float exposure = (0.60 + 0.68 * shade) * (1.0 - 0.25 * edge);
         vColor = color * (ambient + sun) * ao * exposure;
         float glow = pow(v, 4.0) * pow(a, 8.0) * 0.59;
         vColor += color * glow * uSunColor * uSunIntensity * (0.55 + back * 1.2);
+        // Soul-awakened tint and tip glow (§6.4).
+        float awake = awakenGlow(aOffset.xz);
+        vColor = mix(vColor, uAwakenColor * (uAmbientColor * (uAmbient * 0.6) + uSunColor * uSunIntensity * 0.5), awake * 0.5);
+        vColor += color * uAwakenColor * awake * (0.5 + 1.1 * glow) * uSunIntensity;
         // A faint lift where the traveller disturbs the field.
         vColor += color * (splatEnergy + playerEnergy) * 0.05 * uSunColor * uSunIntensity;
 
@@ -338,7 +405,7 @@ export function createGrassMaterials(shared, interaction) {
       attribute vec3 aOffset;
       attribute vec4 aParams; // height, size, phase, tint
       attribute vec3 aColor;
-      uniform float uTime, uWindStrength, uSunIntensity, uAmbient, uFieldRadius, uDetail;
+      uniform float uTime, uWindStrength, uSunIntensity, uAmbient, uDenseRadius, uFieldRadius, uDetail;
       uniform vec2 uOrigin, uWindDir, uFieldCenter;
       uniform vec3 uSunDir, uSunColor, uAmbientColor;
       varying vec2 vUv;
@@ -347,12 +414,14 @@ export function createGrassMaterials(shared, interaction) {
       ${SPLAT_GLSL}
       ${WIND_GLSL}
       ${PLAYER_GLSL}
+      ${AWAKEN_GLSL}
       ${FOG_GLSL}
       void main() {
         float ring = length(aOffset.xz - uFieldCenter);
-        float fade = 1.0 - smoothstep(uFieldRadius * 0.42, uFieldRadius * 0.92, ring);
-        float thin = smoothstep(uFieldRadius * 0.55, uFieldRadius * 0.95, ring);
-        if (fade < 0.03 || aParams.w < thin * (0.85 - 0.5 * uDetail)) {
+        float edge = smoothstep(uDenseRadius, uFieldRadius, ring);
+        float fade = 1.0 - edge;
+        float thin = edge * (0.85 - 0.40 * uDetail);
+        if (fade < 0.02 || aParams.w < thin) {
           vUv = vec2(0.0);
           vColor = vec3(0.0);
           vFog = 1.0;
@@ -360,10 +429,12 @@ export function createGrassMaterials(shared, interaction) {
           return;
         }
         vUv = uv;
-        float height = aParams.x * (0.55 + 0.45 * fade);
-        float size = aParams.y * (0.55 + 0.45 * fade);
+        float height = aParams.x * fade;
+        float size = aParams.y * fade;
         float phase = aParams.z;
         float tint = aParams.w;
+        float awake = awakenGlow(aOffset.xz);
+        size *= 1.0 + 0.9 * awake;
 
         float splatEnergy, playerEnergy;
         vec2 splat = applySplats(aOffset.xz, phase, uTime, splatEnergy);
@@ -392,6 +463,8 @@ export function createGrassMaterials(shared, interaction) {
         vec3 ambient = uAmbientColor * (uAmbient * 0.80);
         vec3 sun = uSunColor * uSunIntensity * (diff * 0.30 + 0.14 + back * 0.32);
         vColor = aColor * (ambient + sun) * ao * 0.88;
+        vColor = mix(vColor, uAwakenColor * (uAmbientColor * (uAmbient * 0.8) + uSunColor * uSunIntensity * 0.4), awake * 0.45);
+        vColor += aColor * uAwakenColor * awake * 0.5 * uSunIntensity;
         vFog = skyfieldFog(dist);
 
         gl_Position = projectionMatrix * viewMatrix * vec4(renderWorld, 1.0);

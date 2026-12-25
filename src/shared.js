@@ -22,6 +22,7 @@ export const shared = {
   uCloudCover: { value: 0 },
   uStars: { value: 0 },
   uWind: { value: 1.0 },
+  uWindDir: { value: new THREE.Vector2(0.86, 0.32) },
   uFlash: { value: 0 },
   uOrigin: { value: new THREE.Vector2() }
 };

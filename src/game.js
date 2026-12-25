@@ -661,6 +661,7 @@ export class Game {
       this._syncInput();
     }
     this.ui.setPhoto(next);
+    this.rig.setPhoto(next);
     this.audio.click();
   }
 
@@ -785,6 +786,7 @@ export class Game {
     this.player.addEnergy(PLAYER.moteEnergy);
     this.bursts.spawn(soul.x, soul.y, soul.z, 20, 3.6);
     this.audio.soulConnect();
+    this.rig.setMoment('soul', 2.5);
     this.ui.pulseEnergy();
     this.ui.toast(`A soul joins you · ${this.souls.connected}`, 'The wind opens a little wider', 2600);
     if (soul.windRiver) {
@@ -801,6 +803,7 @@ export class Game {
   _onSoulsConnected(info) {
     this.audio.soulDiscover();
     this.audio.chime(info.connected + 5, true);
+    this.rig.setMoment('awakening', 4);
     this.ui.toast('The field remembers', 'A river of wind carries you onward', 4200);
     if (info.windRiver) {
       this.windField.activateRiver(
@@ -979,6 +982,9 @@ export class Game {
       energy: p.energy,
       updraft: p.updraft,
       lastLanding: p.lastLanding,
+      diving: p.diving,
+      airSpeed: p.airSpeed,
+      soulInteraction: 0,
       time: this.time,
       origin,
       groundY

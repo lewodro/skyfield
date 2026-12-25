@@ -42,15 +42,15 @@ export const PLAYER = {
   wingLift: 16.15,       // base wing lift that offsets gravity at cruise (m/s^2)
   verticalDrag: 3.0,     // linear vertical drag (1/s)
   liftK: 5.0,            // dynamic lift per m/s of excess speed (the soar)
-  climbAccel: 27.45,     // powered-climb control acceleration (m/s^2)
-  diveAccel: 28.65,      // dive control acceleration, nose-down (m/s^2)
+  climbAccel: 23.0,      // powered-climb control acceleration (m/s^2) — softened so a climb breathes in
+  diveAccel: 24.0,       // dive control acceleration, nose-down (m/s^2) — softened so a dive builds gradually
   pullUpBleed: 1.2,      // speed -> altitude trade while soaring (1/s per m/s climb)
   stallSpeed: 4.0,       // below this airspeed the wing stalls (m/s)
   stallSink: 0.6,        // extra sink force while stalled (m/s^2)
   updraftLift: 14.0,     // vertical lift per unit updraft (m/s^2)
   glideRatio: 6.4,       // nominal lift/drag at cruise (informational)
   turnRate: 2.0,         // flight turn authority (1/s)
-  glideDrag: 0.35,       // gentle airspeed decay while coasting above cruise (1/s)
+  glideDrag: 0.3,        // gentle airspeed decay while coasting above cruise (1/s) — a touch more momentum retention for the zoom-climb
 
   // wind coupling (only when player.wind is attached)
   windCarry: 1.0,        // fraction of horizontal wind added to ground velocity
@@ -446,9 +446,9 @@ export class Player {
     // Turning right (negative yaw delta) banks right (positive), matching the
     // strafe term so roll always tips toward the inside of the turn.
     const targetBank = this.flying
-      ? clamp(-this.lastYawChange * 0.075 + right * 0.16, -0.55, 0.55)
+      ? clamp(-this.lastYawChange * 0.085 + right * 0.12, -0.55, 0.55)
       : clamp(-this.lastYawChange * 0.02, -0.12, 0.12);
-    this.bank += (targetBank - this.bank) * (1 - Math.exp(-6 * dt));
+    this.bank += (targetBank - this.bank) * (1 - Math.exp(-5.5 * dt));
 
     if (this.grounded && this.groundSpeed > 0.35) {
       this.walkPhase += this.groundSpeed * dt * 2.25;

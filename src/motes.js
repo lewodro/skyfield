@@ -1,13 +1,24 @@
 import * as THREE from 'three';
-import { mulberry32, seedFrom } from './noise.js';
+import { clamp, mulberry32, seedFrom } from './noise.js';
 import { shared as defaultShared } from './shared.js';
 
 /*
  * Light motes refill flight, bursts celebrate collecting them, and drifting
  * pollen makes the wind visible. All three use one additive point cloud each.
+ *
+ * Motes and pollen lean into shared.uWindDir so the wind reads as a direction
+ * rather than random scatter. Pollen is OFF by default — it only appears when
+ * something explicitly raises its level (see setLevel).
  */
 
 const MOTE_CELL = 42;
+const FALLBACK_WIND_DIR = new THREE.Vector2(0.86, 0.32);
+
+/* A shared uniform reference, or a safe local copy if the caller passed a
+ * partial "shared" bag (defensive only; game.js passes the real one). */
+function windDirUniform(shared, name) {
+  return (shared && shared[name] && shared[name].value) ? shared[name] : { value: FALLBACK_WIND_DIR.clone() };
+}
 
 function glowShader() {
   return {
@@ -15,15 +26,20 @@ function glowShader() {
       precision highp float;
       attribute float aPhase;
       attribute float aSize;
-      uniform float uTime, uPointScale, uFogDensity, uSpeed, uDrift;
-      uniform vec2 uOrigin;
+      uniform float uTime, uPointScale, uFogDensity, uSpeed, uDrift, uWind;
+      uniform vec2 uOrigin, uWindDir;
       varying float vPulse;
       varying float vFog;
       void main() {
         vec3 pos = position;
         float t = uTime * uSpeed;
-        pos.x += sin(t * 0.57 + aPhase) * 0.42 * uDrift;
-        pos.z += cos(t * 0.49 + aPhase * 1.7) * 0.42 * uDrift;
+        // Gentle, bounded sway along the prevailing wind so the field leans
+        // the way the air moves without the motes escaping their collect cell.
+        float w = t * 0.11 * (0.4 + 0.6 * uWind);
+        pos.x += uWindDir.x * sin(w + aPhase * 0.7) * 1.6 * uDrift;
+        pos.z += uWindDir.y * sin(w + aPhase * 0.7) * 1.6 * uDrift;
+        pos.x += sin(t * 0.57 + aPhase) * 0.20 * uDrift;
+        pos.z += cos(t * 0.49 + aPhase * 1.7) * 0.20 * uDrift;
         pos.y += sin(t * 1.27 + aPhase * 2.1) * 0.26 * uDrift;
         vec3 render = pos - vec3(uOrigin.x, 0.0, uOrigin.y);
         vec4 mv = viewMatrix * vec4(render, 1.0);
@@ -72,6 +88,7 @@ export class MoteField {
     this.lastCell = '';
     this.radius = 4;
     this.lastCollectTime = -1;
+    this.level = 1;
 
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.BufferAttribute(this.positions, 3));
@@ -90,6 +107,8 @@ export class MoteField {
         uPointScale: { value: 600 },
         uSpeed: { value: 1 },
         uDrift: { value: 1 },
+        uWind: shared.uWind || { value: 1 },
+        uWindDir: windDirUniform(shared, 'uWindDir'),
         uIntensity: { value: 1.5 },
         uWarm: { value: new THREE.Color(1.0, 0.58, 0.2) }
       },
@@ -111,6 +130,19 @@ export class MoteField {
       this.radius = radius;
       this.lastCell = '';
     }
+  }
+
+  /* 0..1 — fades the whole field in/out (visual only; collect still works so
+   * the gameplay loop never silently breaks). */
+  setLevel(level) {
+    this.level = clamp(level, 0, 1);
+    this.points.visible = this.level > 0.01;
+  }
+
+  dispose() {
+    if (this.scene && typeof this.scene.remove === 'function') this.scene.remove(this.points);
+    if (this.points.geometry) this.points.geometry.dispose();
+    if (this.points.material) this.points.material.dispose();
   }
 
   _cellMotes(cx, cz) {
@@ -170,7 +202,7 @@ export class MoteField {
   update(playerX, playerZ, time, pixelScale) {
     this._rebuild(playerX, playerZ);
     this.material.uniforms.uPointScale.value = pixelScale;
-    this.material.uniforms.uIntensity.value = 1.25 + 0.25 * Math.sin(time * 1.7);
+    this.material.uniforms.uIntensity.value = (1.25 + 0.25 * Math.sin(time * 1.7)) * this.level;
   }
 
   /* Returns collected motes this frame. */
@@ -203,6 +235,7 @@ export class MoteField {
 
 export class Bursts {
   constructor(scene, shared = defaultShared, capacity = 160) {
+    this.scene = scene;
     this.capacity = capacity;
     this.positions = new Float32Array(capacity * 3);
     this.alphas = new Float32Array(capacity);
@@ -316,11 +349,20 @@ export class Bursts {
     geometry.attributes.aSize.needsUpdate = true;
     geometry.setDrawRange(0, count);
   }
+
+  dispose() {
+    if (this.scene && typeof this.scene.remove === 'function') this.scene.remove(this.points);
+    if (this.points.geometry) this.points.geometry.dispose();
+    if (this.points.material) this.points.material.dispose();
+    this.particles.length = 0;
+  }
 }
 
 export class PollenField {
   constructor(scene, shared = defaultShared, count = 360) {
+    this.scene = scene;
     this.count = count;
+    this.level = 0; // OFF by default — pollen is opt-in, not ambient.
     const bases = new Float32Array(count * 3);
     const phases = new Float32Array(count);
     const random = mulberry32(1337);
@@ -340,7 +382,7 @@ export class PollenField {
         uTime: shared.uTime,
         uOrigin: shared.uOrigin,
         uCenter: { value: new THREE.Vector3() },
-        uWindDir: { value: new THREE.Vector2(0.86, 0.32) },
+        uWindDir: windDirUniform(shared, 'uWindDir'),
         uWind: shared.uWind,
         uAmbient: shared.uAmbient,
         uPointRatio: { value: 1 },
@@ -393,11 +435,25 @@ export class PollenField {
     this.points = new THREE.Points(geometry, this.material);
     this.points.frustumCulled = false;
     this.points.renderOrder = 38;
+    this.points.visible = false;
     scene.add(this.points);
   }
 
+  /* 0..1 — opt-in pollen. The field only draws while level > 0. */
+  setLevel(level) {
+    this.level = clamp(level, 0, 1);
+    this.points.visible = this.level > 0.01;
+  }
+
+  dispose() {
+    if (this.scene && typeof this.scene.remove === 'function') this.scene.remove(this.points);
+    if (this.points.geometry) this.points.geometry.dispose();
+    if (this.points.material) this.points.material.dispose();
+  }
+
   update(centerX, centerY, centerZ, ratio) {
+    if (!this.points.visible) return;
     this.material.uniforms.uCenter.value.set(centerX, centerY, centerZ);
-    this.material.uniforms.uPointRatio.value = ratio;
+    this.material.uniforms.uPointRatio.value = ratio * this.level;
   }
 }

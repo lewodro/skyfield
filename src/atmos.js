@@ -57,6 +57,7 @@ export function createAtmos(scene, shared = defaultShared, env = {}) {
   const uFogDensity = uniform(sh, 'uFogDensity', 0.0019);
   const uAmbient = uniform(sh, 'uAmbient', 1.0);
   const uWind = uniform(sh, 'uWind', 1.0);
+  const uWindDir = uniform(sh, 'uWindDir', new THREE.Vector2(0.86, 0.32));
   const uTime = { value: 0 }; // self-owned so a stubbed shared still animates
 
   const getPlayer = (typeof env.getPlayer === 'function') ? env.getPlayer : null;
@@ -101,6 +102,7 @@ export function createAtmos(scene, shared = defaultShared, env = {}) {
     uFogDensity,
     uAmbient,
     uWind,
+    uWindDir,
     uVelocity: { value: new THREE.Vector3() },
     uSpeed: { value: 0 },
     uStreak: { value: 0 }
@@ -113,14 +115,17 @@ export function createAtmos(scene, shared = defaultShared, env = {}) {
       attribute float aSize;
       uniform float uTime, uPointScale, uFogDensity, uSpeed, uWind;
       uniform vec3 uCenter, uVelocity;
-      uniform vec2 uOrigin;
+      uniform vec2 uOrigin, uWindDir;
       varying float vFade;
       varying float vFog;
       varying vec2 vStreak;
       void main() {
         vec3 box = vec3(46.0, 30.0, 46.0);
-        // Drift the whole field against the flight velocity; wrap in the box.
-        vec3 d = uVelocity * (uTime * (1.4 + uSpeed * 0.24) * (0.4 + 0.6 * uWind));
+        // Flow = the traveller's velocity plus the prevailing wind, so streaks
+        // answer both your movement and the air. Drift the whole field against
+        // it; wrap in the box.
+        vec3 flow = uVelocity + vec3(uWindDir.x, 0.0, uWindDir.y) * (uWind * 2.6);
+        vec3 d = flow * (uTime * (1.4 + uSpeed * 0.24) * (0.4 + 0.6 * uWind));
         vec3 q = mod(position * box - d, box) - box * 0.5;
         q.x += sin(uTime * 0.5 + aPhase) * 0.7;
         q.z += cos(uTime * 0.44 + aPhase * 1.7) * 0.7;
@@ -131,8 +136,8 @@ export function createAtmos(scene, shared = defaultShared, env = {}) {
         float dist = length(mv.xyz);
         gl_Position = projectionMatrix * mv;
         gl_PointSize = clamp(uPointScale * aSize / max(dist, 1.0), 1.0, 46.0);
-        // Streak direction: project the (normalised) velocity into view space.
-        vec3 vv = length(uVelocity) > 0.001 ? normalize(uVelocity) : vec3(0.0, 0.0, 1.0);
+        // Streak direction: project the flow direction into view space.
+        vec3 vv = length(flow) > 0.001 ? normalize(flow) : vec3(0.0, 0.0, 1.0);
         vec4 vdir = viewMatrix * vec4(vv, 0.0);
         vStreak = normalize(vdir.xy + vec2(0.0001));
         float vis = 0.16 + 0.84 * smoothstep(1.5, 12.0, uSpeed);

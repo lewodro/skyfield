@@ -1,27 +1,27 @@
 import * as THREE from 'three';
 import { clamp, smoothstep } from './noise.js';
-import { CharacterStateMachine, damp } from './character.js';
+import { CharacterAnimator, damp } from './character.js';
+import { blendPose, poseBuffer, BONE_COUNT } from './pose.js';
+import { createRig, solveLegIK } from './rig.js';
 import { createClothCape, createClothHem } from './cloth.js';
 
 /*
- * The traveller: a refined hooded figure with an articulated skeleton and a
- * real animation state machine.
+ * The traveller: a rigged, skinned, hooded figure with a real skeleton, a
+ * clip/blend animation controller, procedural foot IK, and a rebuilt
+ * aerodynamically-driven cloth cape.
  *
- * Skeleton (in body-local space, feet at y = 0, forward = +Z):
- *   body
- *     hips                 (y ~ 0.92)  -> legs, chest, robe
- *       chest              (upper body, counter-rotates) -> arms, head, scarf, ember
- *       legL / legR        (hip -> knee -> ankle -> boot)
- *       robe               (skirt, sways)
- *     hem                  (cloth-simulated robe hem, around the legs)
- *     cape                 (cloth-simulated cape, pinned to the shoulders)
+ *   group (position + yaw)
+ *     body (bob + banking roll)
+ *       skinnedMesh (skeleton lives underneath it)
+ *       cape (cloth, pinned to the cloak-anchor bones)
+ *       hem   (cloth robe skirt)
  *
- * The body group is positioned at (x - origin.x, y, z - origin.z) and yawed by
- * the group. All limb angles are blended from the CharacterStateMachine
- * weights, which are already cross-faded, so nothing ever snaps.
+ * Bone posing comes from src/pose.js (pure clip poses blended from the
+ * CharacterAnimator weights); src/rig.js owns the skeleton + merged body
+ * geometry + shader materials + two-bone foot IK.
  */
 
-const TWO_PI = Math.PI * 2;
+const CAPE_COLS = 12;
 const lin = (r, g, b) => new THREE.Color().setRGB(r, g, b);
 
 function makeGlowTexture() {
@@ -59,127 +59,20 @@ export function createAvatar(scene, shared) {
   scene.add(group);
 
   const body = new THREE.Group();
+  body.name = 'travellerBodyGroup';
   group.add(body);
 
-  /* --------------------------------------------------------------- */
-  /* Materials                                                        */
-  /* --------------------------------------------------------------- */
+  /* ---------------- Skeleton + skinned body ---------------- */
+  const rig = createRig(shared);
+  body.add(rig.mesh);
 
-  const robeMat = new THREE.MeshLambertMaterial({ color: lin(0.72, 0.62, 0.48), side: THREE.DoubleSide });
-  const tunicMat = new THREE.MeshLambertMaterial({ color: lin(0.10, 0.21, 0.30), side: THREE.DoubleSide });
-  const hoodMat = new THREE.MeshLambertMaterial({ color: lin(0.12, 0.16, 0.36), side: THREE.DoubleSide });
-  const skinMat = new THREE.MeshLambertMaterial({ color: lin(0.86, 0.68, 0.52) });
-  const scarfMat = new THREE.MeshLambertMaterial({ color: lin(0.74, 0.22, 0.30) });
-  const bootMat = new THREE.MeshLambertMaterial({ color: lin(0.10, 0.075, 0.06) });
-  const goldMat = new THREE.MeshLambertMaterial({ color: lin(0.95, 0.68, 0.28), emissive: lin(0.16, 0.08, 0.01) });
-  const beltMat = new THREE.MeshLambertMaterial({ color: lin(0.22, 0.14, 0.09) });
-
-  /* --------------------------------------------------------------- */
-  /* Skeleton                                                         */
-  /* --------------------------------------------------------------- */
-
-  const HIPS_Y = 0.92;
-
-  const hips = new THREE.Group();
-  hips.position.y = HIPS_Y;
-  body.add(hips);
-
-  const chest = new THREE.Group();
-  hips.add(chest);
-
-  // Torso / tunic (upper body).
-  const tunic = new THREE.Mesh(new THREE.CylinderGeometry(0.145, 0.20, 0.46, 12, 1, true), tunicMat);
-  tunic.position.y = 0.21;
-  chest.add(tunic);
-
-  // Robe skirt (sits on the hips, sways).
-  const robe = new THREE.Mesh(new THREE.CylinderGeometry(0.20, 0.33, 0.50, 14, 1, true), robeMat);
-  robe.position.y = -0.22;
-  hips.add(robe);
-
-  // Belt with a gold buckle.
-  const belt = new THREE.Mesh(new THREE.TorusGeometry(0.205, 0.02, 6, 18), beltMat);
-  belt.rotation.x = Math.PI / 2;
-  belt.position.y = 0.03;
-  hips.add(belt);
-  const buckle = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.03), goldMat);
-  buckle.position.set(0, 0.04, 0.205);
-  hips.add(buckle);
-
-  // Head + hood (counter-rotates to stay level).
-  const headGroup = new THREE.Group();
-  headGroup.position.y = 0.54;
-  chest.add(headGroup);
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.115, 14, 12), skinMat);
-  head.position.y = 0.07;
-  headGroup.add(head);
-  const hood = new THREE.Mesh(new THREE.SphereGeometry(0.155, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.66), hoodMat);
-  hood.position.set(0, 0.085, -0.01);
-  hood.rotation.x = -0.28;
-  headGroup.add(hood);
-  const hoodBack = new THREE.Mesh(new THREE.ConeGeometry(0.13, 0.32, 10, 1, true), hoodMat);
-  hoodBack.position.set(0, 0.04, -0.11);
-  hoodBack.rotation.x = -0.5;
-  headGroup.add(hoodBack);
-
-  // Scarf collar.
-  const scarf = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.05, 8, 18), scarfMat);
-  scarf.rotation.x = Math.PI / 2;
-  scarf.position.y = 0.49;
-  chest.add(scarf);
-
-  // Arms: shoulder -> upper -> elbow -> forearm -> hand.
-  const arms = [];
-  for (const side of [-1, 1]) {
-    const shoulder = new THREE.Group();
-    shoulder.position.set(side * 0.21, 0.42, 0);
-    const upper = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.05, 0.30, 8), tunicMat);
-    upper.position.y = -0.15;
-    shoulder.add(upper);
-    const elbow = new THREE.Group();
-    elbow.position.y = -0.30;
-    shoulder.add(elbow);
-    const fore = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.038, 0.26, 8), tunicMat);
-    fore.position.y = -0.13;
-    elbow.add(fore);
-    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.05, 8, 6), skinMat);
-    hand.position.y = -0.30;
-    elbow.add(hand);
-    chest.add(shoulder);
-    arms.push({ shoulder, elbow, side });
-  }
-
-  // Legs: hip -> thigh -> knee -> shin -> ankle -> boot.
-  const legs = [];
-  for (const side of [-1, 1]) {
-    const hip = new THREE.Group();
-    hip.position.set(side * 0.11, 0, 0);
-    const thigh = new THREE.Mesh(new THREE.CylinderGeometry(0.062, 0.05, 0.42, 8), robeMat);
-    thigh.position.y = -0.21;
-    hip.add(thigh);
-    const knee = new THREE.Group();
-    knee.position.y = -0.42;
-    hip.add(knee);
-    const shin = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.046, 0.36, 8), robeMat);
-    shin.position.y = -0.18;
-    knee.add(shin);
-    const ankle = new THREE.Group();
-    ankle.position.y = -0.36;
-    knee.add(ankle);
-    const boot = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.055, 0.16, 7), bootMat);
-    boot.position.y = -0.06;
-    ankle.add(boot);
-    const toe = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.05, 0.14), bootMat);
-    toe.position.set(0, -0.13, 0.06);
-    ankle.add(toe);
-    hips.add(hip);
-    legs.push({ hip, knee, ankle, side });
-  }
-
-  // Back lantern (the warm ember).
-  const ember = new THREE.Mesh(new THREE.OctahedronGeometry(0.05, 0), new THREE.MeshBasicMaterial({ color: lin(2.4, 1.55, 0.62) }));
-  ember.position.set(0, 0.28, -0.24);
-  chest.add(ember);
+  /* ---------------- Back lantern (ember) + glow ---------------- */
+  const ember = new THREE.Mesh(
+    new THREE.OctahedronGeometry(0.05, 0),
+    new THREE.MeshBasicMaterial({ color: lin(2.4, 1.55, 0.62), fog: false })
+  );
+  ember.position.set(0, 0.0, -0.20);
+  rig.bones.chest.add(ember);
 
   const glow = new THREE.Sprite(new THREE.SpriteMaterial({
     map: makeGlowTexture(),
@@ -190,22 +83,16 @@ export function createAvatar(scene, shared) {
     fog: false
   }));
   glow.scale.set(0.66, 0.66, 1);
-  glow.position.set(0, 0.28, -0.26);
-  chest.add(glow);
+  glow.position.set(0, 0.0, -0.22);
+  rig.bones.chest.add(glow);
 
-  /* --------------------------------------------------------------- */
-  /* Cloth (cape + robe hem)                                          */
-  /* --------------------------------------------------------------- */
-
-  const cape = createClothCape(shared);
+  /* ---------------- Cloth (cape + robe hem) ---------------- */
+  const cape = createClothCape(shared, { cols: CAPE_COLS });
   body.add(cape.mesh);
   const hem = createClothHem(shared);
   body.add(hem.mesh);
 
-  /* --------------------------------------------------------------- */
-  /* Soft contact shadow                                              */
-  /* --------------------------------------------------------------- */
-
+  /* ---------------- Soft contact shadow ---------------- */
   const shadow = new THREE.Mesh(
     new THREE.PlaneGeometry(1.9, 1.9),
     new THREE.MeshBasicMaterial({
@@ -221,26 +108,62 @@ export function createAvatar(scene, shared) {
   shadow.renderOrder = 4;
   scene.add(shadow);
 
-  /* --------------------------------------------------------------- */
-  /* Animation state                                                  */
-  /* --------------------------------------------------------------- */
+  /* ---------------- Animation state ---------------- */
+  const anim = new CharacterAnimator();
+  const poseBuf = poseBuffer();
 
-  const sm = new CharacterStateMachine();
-
-  // Continuous, frame-rate independent smoothing.
-  let smoothLean = 0;
-  let smoothBank = 0;
   let smoothBob = 0;
-  let prevVel = new THREE.Vector3();
+  let smoothBank = 0;
+
+  const ctx = { phase: 0, time: 0, speedNorm: 0, bank: 0 };
+
   const velocity = new THREE.Vector3();
+  const prevVel = new THREE.Vector3();
   const acceleration = new THREE.Vector3();
   const bodyQ = new THREE.Quaternion();
-  const ambientWind = new THREE.Vector3();
+  const invBodyQ = new THREE.Quaternion();
+  const bodyPos = new THREE.Vector3();
+  const footWorld = new THREE.Vector3();
+  const footTarget = new THREE.Vector3();
+  const anchorWorld = new THREE.Vector3();
+  const anchorL = new THREE.Vector3();
+  const anchorT = new THREE.Vector3();
+  const anchorR = new THREE.Vector3();
+  const anchorA = new THREE.Vector3();
+  const anchors = new Float32Array(CAPE_COLS * 3);
+
+  const poseThighQ = new THREE.Quaternion();
+  const poseShinQ = new THREE.Quaternion();
   let hasPrevVel = false;
 
-  /* --------------------------------------------------------------- */
-  /* Update                                                           */
-  /* --------------------------------------------------------------- */
+  // Preallocated per-frame state (allocation-free hot path).
+  const animState = {
+    grounded: false, flying: false, speed: 0, groundSpeed: 0, vy: 0,
+    energy: 100, updraft: 0, bank: 0, altitude: 0, lastLanding: 0,
+    diving: false, soulInteraction: 0
+  };
+  const envCape = {
+    time: 0, dt: 0, bodyQuat: bodyQ, velocity, acceleration,
+    drag: 1.8, lift: 0, turbulence: 0.3, flutter: 0,
+    windDir: shared.uWindDir.value, windMag: 0, pressure: 0.55, skinFriction: 1.4,
+    anchors
+  };
+  const envHem = {
+    time: 0, dt: 0, bodyQuat: bodyQ, velocity, acceleration,
+    drag: 2.2, lift: 0, turbulence: 0.2, flutter: 0,
+    windDir: shared.uWindDir.value, windMag: 0, pressure: 0.3, skinFriction: 1.8
+  };
+
+  function footIK(side, groundBlend) {
+    const s = side < 0 ? 'L' : 'R';
+    const thigh = rig.bones['thigh' + s];
+    const shin = rig.bones['shin' + s];
+    poseThighQ.copy(thigh.quaternion);
+    poseShinQ.copy(shin.quaternion);
+    solveLegIK(rig, side, footTarget);
+    thigh.quaternion.slerpQuaternions(poseThighQ, thigh.quaternion, groundBlend);
+    shin.quaternion.slerpQuaternions(poseShinQ, shin.quaternion, groundBlend);
+  }
 
   function update(state, dt) {
     dt = clamp(dt, 0, 0.05);
@@ -248,170 +171,146 @@ export function createAvatar(scene, shared) {
     const ox = state.origin?.x ?? 0;
     const oz = state.origin?.z ?? 0;
 
-    const x = state.x ?? 0;
-    const y = state.y ?? 0;
-    const z = state.z ?? 0;
-    const vx = state.vx ?? 0;
-    const vy = state.vy ?? 0;
-    const vz = state.vz ?? 0;
+    const x = state.x ?? 0, y = state.y ?? 0, z = state.z ?? 0;
+    const vx = state.vx ?? 0, vy = state.vy ?? 0, vz = state.vz ?? 0;
     const yaw = state.yaw ?? 0;
     const flying = !!state.flying;
     const grounded = !!state.grounded;
     const speed = state.speed ?? Math.hypot(vx, vy, vz);
     const groundSpeed = state.groundSpeed ?? (grounded ? Math.hypot(vx, vz) : 0);
-    const walkPhase = state.walkPhase ?? 0;
     const bankIn = state.bank ?? 0;
     const energy = state.energy ?? 100;
     const updraft = state.updraft ?? 0;
+    const groundY = state.groundY ?? y;
+    const altitude = state.altitude ?? Math.max(0, y - groundY);
 
     group.position.set(x - ox, y, z - oz);
     group.rotation.y = yaw;
 
-    // Advance the state machine (its weights are already cross-faded).
-    sm.update({ grounded, flying, speed, groundSpeed, vy, energy, updraft, lastLanding: state.lastLanding }, dt);
-    const w = sm.weights;
-    const land = sm.land;
-    const impact = sm.impact;
+    /* --- Controller + pose ------------------------------------ */
+    animState.grounded = grounded;
+    animState.flying = flying;
+    animState.speed = speed;
+    animState.groundSpeed = groundSpeed;
+    animState.vy = vy;
+    animState.energy = energy;
+    animState.updraft = updraft;
+    animState.bank = bankIn;
+    animState.altitude = altitude;
+    animState.lastLanding = state.lastLanding ?? 0;
+    animState.diving = state.diving ?? false;
+    animState.soulInteraction = state.soulInteraction ?? 0;
+    anim.update(animState, dt);
 
-    const wGround = w.idle + w.walk + w.run;
-    const airborne = 1 - wGround;
-    const walkAmt = w.walk + w.run;
-    const speedNorm = clamp(speed / 12, 0, 1.25);
+    const wIdle = anim.w('idle'), wWalk = anim.w('walk'), wRun = anim.w('run');
+    const wGlide = anim.w('glide'), wDive = anim.w('dive'), wFall = anim.w('freefall');
 
-    /* --- Body lean (weighted across states) ---------------------- */
-    const targetLean =
-      w.idle * 0.0 +
-      w.walk * 0.07 +
-      w.run * 0.22 +
-      w.jump * (-0.18) +
-      w.fall * 0.12 +
-      w.glide * clamp(speedNorm * 0.30 + 0.06, 0, 0.55) +
-      w.climb * (-0.30) +
-      w.dive * 0.95 +
-      w.stall * 0.16;
-
-    smoothLean = damp(smoothLean, targetLean, 6.0, dt);
-    smoothBank = damp(smoothBank, clamp(bankIn, -0.5, 0.5), 5.0, dt);
-    body.rotation.x = smoothLean;
-    body.rotation.z = smoothBank;
-
-    /* --- Bob / breathing / landing squash ------------------------- */
-    const step = Math.abs(Math.sin(walkPhase));
-    const bobTarget = grounded ? step * (0.05 * w.walk + 0.075 * w.run) : 0;
-    smoothBob = damp(smoothBob, bobTarget, 12.0, dt);
-    const breathe = Math.sin(time * 1.7) * 0.012 * w.idle;
-    const squash = -land * 0.12 - impact * 0.03;
+    /* Body bob / breathing / landing squash. */
+    const step = Math.abs(Math.sin(anim.phase));
+    const bobTarget = grounded ? step * (0.05 * wWalk + 0.075 * wRun) : 0;
+    smoothBob = damp(smoothBob, bobTarget, 12, dt);
+    const breathe = Math.sin(time * 1.7) * 0.012 * wIdle;
+    const squash = -anim.landing * 0.1;
     body.position.y = smoothBob + breathe + squash;
 
-    /* --- Hip sway + chest counter-rotation ------------------------ */
-    const swayX = Math.sin(walkPhase) * 0.035 * walkAmt + Math.sin(walkPhase * 0.5) * 0.012 * walkAmt;
-    hips.position.x = swayX + w.glide * 0.02;
-    hips.rotation.z = Math.sin(walkPhase) * 0.05 * walkAmt + smoothBank * 0.15;
-    chest.rotation.y = damp(chest.rotation.y, -Math.sin(walkPhase) * 0.10 * walkAmt + bankIn * 0.2, 6.0, dt);
-    chest.rotation.x = damp(chest.rotation.x, w.run * 0.10 - smoothLean * 0.35, 6.0, dt);
+    /* Whole-body banking roll (glider leans into turns). */
+    smoothBank = damp(smoothBank, clamp(bankIn, -0.5, 0.5) * 0.55, 6, dt);
+    body.rotation.z = smoothBank;
 
-    /* --- Head stays level, counter to body lean -------------------- */
-    headGroup.rotation.x = damp(headGroup.rotation.x, -smoothLean * 0.55 + w.run * 0.04, 6.0, dt);
-    headGroup.rotation.z = damp(headGroup.rotation.z, -smoothBank * 0.5, 6.0, dt);
-    headGroup.rotation.y = damp(headGroup.rotation.y, Math.sin(walkPhase) * 0.06 * walkAmt, 5.0, dt);
+    /* Blend clips into bone rotations. */
+    ctx.phase = anim.phase;
+    ctx.time = time;
+    ctx.speedNorm = clamp(speed / 12, 0, 1.25);
+    ctx.bank = bankIn;
+    blendPose(anim, ctx, poseBuf);
+    for (let i = 0; i < BONE_COUNT; i++) {
+      rig.list[i].rotation.set(poseBuf[i * 3], poseBuf[i * 3 + 1], poseBuf[i * 3 + 2]);
+    }
+    // Hood sway in the wind (identity from the pose, add a gentle drift).
+    rig.bones.hood.rotation.z += Math.sin(time * 0.6) * 0.045 * (0.4 + shared.uWind.value * 0.3);
 
-    /* --- Legs ------------------------------------------------------ */
-    for (const { hip, knee, ankle, side } of legs) {
-      const ph = ((walkPhase / TWO_PI) + (side > 0 ? 0 : 0.5)) % 1;
-      const lift = Math.sin(Math.PI * (ph < 0.5 ? ph * 2 : 0));
-      const hipPitch = Math.sin(TWO_PI * ph) * 0.5 + Math.sin(4 * Math.PI * ph) * 0.12;
-      const kneeBend = 0.10 + lift * 0.8;
-      const anklePitch = lift * 0.25;
+    group.updateMatrixWorld(true);
 
-      const airLegX =
-        w.glide * 0.35 + w.dive * 0.6 + w.climb * 0.2 +
-        w.jump * 0.4 + w.fall * 0.25 + w.stall * 0.3;
-      const airKnee =
-        w.dive * 0.6 + w.climb * 0.35 + w.glide * 0.3 +
-        w.stall * 0.3 + w.jump * 0.5 + w.fall * 0.35;
-      const legSpread = w.glide * 0.12 + w.dive * 0.05;
-
-      hip.rotation.x = -hipPitch * walkAmt * (1 - airborne) + airLegX;
-      hip.rotation.z = side * legSpread;
-      knee.rotation.x = kneeBend * walkAmt * (1 - airborne) + airKnee + w.idle * 0.04;
-      ankle.rotation.x = -anklePitch * walkAmt * (1 - airborne) - (w.glide * 0.2 + w.dive * 0.3);
-      ankle.position.y = walkAmt * lift * 0.07 * (1 - airborne);
+    /* --- Foot IK (plant feet on uneven terrain) --------------- */
+    const groundBlend = clamp(wIdle + wWalk + wRun, 0, 1);
+    if (groundBlend > 0.02) {
+      for (const side of [-1, 1]) {
+        const foot = rig.bones[side < 0 ? 'footL' : 'footR'];
+        foot.getWorldPosition(footWorld);
+        const gy = (typeof state.terrainHeightAt === 'function')
+          ? state.terrainHeightAt(footWorld.x, footWorld.z)
+          : groundY;
+        footTarget.set(footWorld.x, gy + 0.015, footWorld.z);
+        footIK(side, groundBlend);
+      }
     }
 
-    /* --- Arms ------------------------------------------------------ */
-    for (const { shoulder, elbow, side } of arms) {
-      const aph = ((walkPhase / TWO_PI) + (side > 0 ? 0.5 : 0)) % 1;
-      const armSwing = Math.sin(TWO_PI * aph) * 0.8;
-      const elbowBend = 0.35 + Math.max(0, Math.sin(TWO_PI * aph + 0.5)) * 0.35;
+    /* --- Cloth environment ------------------------------------ */
+    velocity.set(vx, vy, vz);
+    if (hasPrevVel && dt > 1e-4) acceleration.copy(velocity).sub(prevVel).divideScalar(dt);
+    else acceleration.set(0, 0, 0);
+    prevVel.copy(velocity);
+    hasPrevVel = true;
 
-      const airArmX =
-        w.glide * (-0.35) + w.dive * 0.6 + w.climb * (-2.6) +
-        w.jump * (-1.3) + w.fall * (-0.7) + w.stall * (-0.2);
-      const airArmZ = side * (
-        -(w.glide * (1.15 + speedNorm * 0.3) + w.stall * 0.75 + w.fall * 0.55 + w.jump * 0.4) +
-        w.climb * 0.35 + w.dive * 0.2
-      );
-      const airElbow =
-        w.dive * 0.7 + w.climb * 0.35 + w.glide * 0.3 +
-        w.stall * 0.6 + w.jump * 0.6 + w.fall * 0.5;
+    bodyQ.setFromRotationMatrix(body.matrixWorld);
+    invBodyQ.copy(bodyQ).invert();
+    body.getWorldPosition(bodyPos);
 
-      shoulder.rotation.x = -armSwing * walkAmt * (1 - airborne) + airArmX;
-      shoulder.rotation.z = side * (-0.06) * wGround + airArmZ;
-      elbow.rotation.x = elbowBend * walkAmt * (1 - airborne) + airElbow + w.idle * 0.12;
+    // Cloak anchors: interpolate the cape top row across the three bones.
+    rig.bones.capeL.getWorldPosition(anchorWorld);
+    anchorL.copy(anchorWorld).sub(bodyPos).applyQuaternion(invBodyQ);
+    rig.bones.capeTop.getWorldPosition(anchorWorld);
+    anchorT.copy(anchorWorld).sub(bodyPos).applyQuaternion(invBodyQ);
+    rig.bones.capeR.getWorldPosition(anchorWorld);
+    anchorR.copy(anchorWorld).sub(bodyPos).applyQuaternion(invBodyQ);
+    for (let c = 0; c < CAPE_COLS; c++) {
+      const t = c / (CAPE_COLS - 1);
+      if (t < 0.5) { anchorA.copy(anchorL).lerp(anchorT, t * 2); }
+      else { anchorA.copy(anchorT).lerp(anchorR, (t - 0.5) * 2); }
+      anchors[c * 3] = anchorA.x;
+      anchors[c * 3 + 1] = anchorA.y;
+      anchors[c * 3 + 2] = anchorA.z;
     }
 
-    /* --- Ember lantern -------------------------------------------- */
+    const speedNorm = ctx.speedNorm;
+    const clothLift = flying
+      ? (wGlide * speedNorm * 4.0 + wFall * 1.5 + wDive * 1.0)
+      : (wFall * 1.5);
+    const clothTurb = 0.25 + speedNorm * 0.5 + (flying ? 0.5 : 0) + updraft * 0.6;
+    const clothFlutter = grounded ? (wWalk * 1.5 + wRun * 2.5) : 0.5;
+
+    envCape.time = time;
+    envCape.dt = dt;
+    envCape.lift = clothLift;
+    envCape.turbulence = clothTurb;
+    envCape.flutter = clothFlutter;
+    envCape.windMag = shared.uWind.value * 3.0;
+    envCape.pressure = 0.55 + speedNorm * 0.25;
+    cape.update(dt, envCape);
+
+    envHem.time = time;
+    envHem.dt = dt;
+    envHem.lift = clothLift * 0.4;
+    envHem.turbulence = clothTurb * 0.7;
+    envHem.flutter = clothFlutter * 0.6;
+    envHem.windMag = shared.uWind.value * 3.0;
+    hem.update(dt, envHem);
+
+    /* --- Ember lantern ---------------------------------------- */
     ember.rotation.y = time * 1.1;
-    ember.position.y = 0.28 + Math.sin(time * 2.2) * 0.02;
+    ember.position.y = Math.sin(time * 2.2) * 0.02;
     glow.position.y = ember.position.y;
     const pulse = 0.9 + 0.1 * Math.sin(time * 2.7);
     glow.scale.set(0.66 * pulse, 0.66 * pulse, 1);
 
-    /* --- Cloth ---------------------------------------------------- */
-    velocity.set(vx, vy, vz);
-    if (hasPrevVel && dt > 1e-4) {
-      acceleration.copy(velocity).sub(prevVel).divideScalar(dt);
-    } else {
-      acceleration.set(0, 0, 0);
-    }
-    prevVel.copy(velocity);
-    hasPrevVel = true;
-
-    group.updateMatrixWorld(true);
-    bodyQ.setFromRotationMatrix(body.matrixWorld);
-
-    // Modulate cloth response by state.
-    const clothLift = flying
-      ? (w.glide * speedNorm * 4.0 + w.fall * 1.5 + w.dive * 1.0)
-      : (w.jump * 1.5 + w.fall * 1.5);
-    const clothTurb = 0.25 + speedNorm * 0.5 + (flying ? 0.5 : 0) + updraft * 0.6;
-    const clothFlutter = grounded ? (w.walk * 1.5 + w.run * 2.5) : 0.5;
-    const windSpeed = shared.uWind.value;
-    ambientWind.set(Math.sin(time * 0.3) * 0.6 + windSpeed * 0.5, 0, Math.cos(time * 0.23) * 0.4);
-
-    const env = {
-      time,
-      dt,
-      bodyQuat: bodyQ,
-      velocity,
-      acceleration,
-      drag: 1.8,
-      lift: clothLift,
-      turbulence: clothTurb,
-      flutter: clothFlutter,
-      wind: ambientWind
-    };
-    cape.update(dt, env);
-    hem.update(dt, { ...env, drag: 2.5, lift: clothLift * 0.4, turbulence: clothTurb * 0.7, flutter: clothFlutter * 0.6 });
-
-    /* --- Contact shadow ------------------------------------------- */
-    const altitude = Math.max(0, y - (state.groundY ?? y));
-    const shadowAlpha = 0.36 * (1 - smoothstep(0, 13, altitude));
+    /* --- Contact shadow --------------------------------------- */
+    const alt = Math.max(0, y - groundY);
+    const shadowAlpha = 0.36 * (1 - smoothstep(0, 13, alt));
     shadow.material.opacity = shadowAlpha;
     shadow.visible = shadowAlpha > 0.01;
     if (shadow.visible) {
-      const spread = 1 + Math.min(2.2, altitude * 0.075);
-      shadow.position.set(x - ox, (state.groundY ?? y) + 0.06, z - oz);
+      const spread = 1 + Math.min(2.2, alt * 0.075);
+      shadow.position.set(x - ox, groundY + 0.06, z - oz);
       shadow.scale.set(spread, spread, 1);
     }
   }
