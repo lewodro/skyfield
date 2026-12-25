@@ -231,6 +231,8 @@ export class CameraRig {
     this._wasGrounded = true;
     this._sample = {};
     this._lastWorldFocus = new THREE.Vector3();
+    this._pitchOffset = 0;   // smoothed per-mode pitch offset (continuous across modes)
+    this._lookAhead = 0;     // smoothed look-ahead seconds
   }
 
   setYaw(yaw) {
@@ -382,7 +384,7 @@ export class CameraRig {
     this.forward.set(fx, 0, fz);
 
     // Look-ahead: lead the focus along the velocity by `p.lookAhead` seconds.
-    const leadDist = clamp(p.lookAhead * speed, 0, 8);
+    const leadDist = clamp(this._lookAhead * speed, 0, 8);
     const invSp = speed > 0.5 ? 1 / speed : 0;
     const focusX = player.x + player.vx * invSp * leadDist;
     const focusY = player.y + p.focusHeight;
@@ -400,8 +402,14 @@ export class CameraRig {
     const targetPitchBias = flyBlend * clamp(player.vy * p.climbPitch, -p.pitchBiasClamp, p.pitchBiasClamp);
     this.pitchBias += (targetPitchBias - this.pitchBias) * (1 - Math.exp(-3 * dt));
 
-    const cosPitch = Math.cos(this.pitch + p.pitchOffset);
-    const sinPitch = Math.sin(this.pitch + p.pitchOffset);
+    // The per-mode pitch offset and look-ahead are the only camera parameters
+    // that were applied raw; smooth them so crossing a mode boundary
+    // (ground -> takeoff -> glide) never snaps the framing.
+    this._pitchOffset += (p.pitchOffset - this._pitchOffset) * (1 - Math.exp(-6 * dt));
+    this._lookAhead += (p.lookAhead - this._lookAhead) * (1 - Math.exp(-6 * dt));
+
+    const cosPitch = Math.cos(this.pitch + this._pitchOffset);
+    const sinPitch = Math.sin(this.pitch + this._pitchOffset);
     const horizontal = cosPitch * dist;
     let camAbsX = sfx - fx * horizontal;
     let camAbsZ = sfz - fz * horizontal;
