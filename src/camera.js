@@ -217,6 +217,8 @@ export class CameraRig {
     this.forward = new THREE.Vector3(0, 0, 1);
     this.roll = 0;          // bank/roll feel while gliding (radians)
     this.pitchBias = 0;     // dive/climb framing bias (radians)
+    this.tuneDamping = 1;   // dev tuning multiplier (set by the flight tuner)
+    this.tuneLookAhead = 1; // dev tuning multiplier
 
     // Director state.
     this.mode = DIRECTOR_MODES.GROUND;
@@ -389,9 +391,10 @@ export class CameraRig {
     // the character during a dive and made it vanish).
     const focusY = player.y + p.focusHeight;
     this.smoothFocus = this.smoothFocus || new THREE.Vector3(player.x, focusY, player.z);
-    const ease = p.damping;
+    const ease = p.damping * this.tuneDamping;
+    const fEase = p.focusDamping * this.tuneDamping;
     this.smoothFocus.x += (player.x - this.smoothFocus.x) * (1 - Math.exp(-ease * dt));
-    this.smoothFocus.y += (focusY - this.smoothFocus.y) * (1 - Math.exp(-p.focusDamping * dt));
+    this.smoothFocus.y += (focusY - this.smoothFocus.y) * (1 - Math.exp(-fEase * dt));
     this.smoothFocus.z += (player.z - this.smoothFocus.z) * (1 - Math.exp(-ease * dt));
     const sfx = this.smoothFocus.x;
     const sfy = this.smoothFocus.y;
@@ -405,7 +408,7 @@ export class CameraRig {
     // that were applied raw; smooth them so crossing a mode boundary
     // (ground -> takeoff -> glide) never snaps the framing.
     this._pitchOffset += (p.pitchOffset - this._pitchOffset) * (1 - Math.exp(-6 * dt));
-    this._lookAhead += (p.lookAhead - this._lookAhead) * (1 - Math.exp(-6 * dt));
+    this._lookAhead += (p.lookAhead * this.tuneLookAhead - this._lookAhead) * (1 - Math.exp(-6 * dt));
 
     const cosPitch = Math.cos(this.pitch + this._pitchOffset);
     const sinPitch = Math.sin(this.pitch + this._pitchOffset);

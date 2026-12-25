@@ -127,7 +127,7 @@ test('climbing drains energy, gliding is free and diving is fast', () => {
   const p = makePlayer();
   takeOff(p);
   const energyAfterTakeoff = p.energy;
-  step(p, 1.4, { forward: 1, ascend: true });
+  step(p, 1.4, { ascend: true });
   assert.equal(p.flying, true);
   assert.ok(p.vy > 5, `expected a climb, vy=${p.vy}`);
   assert.ok(p.energy < energyAfterTakeoff - 15, 'climbing should drain energy');
@@ -135,28 +135,29 @@ test('climbing drains energy, gliding is free and diving is fast', () => {
   assert.ok(p.altitude > 4);
   const climbY = p.y;
   const glideEnergy = p.energy;
-  step(p, 1.6, { forward: 1 });
+  step(p, 1.6, {});
   assert.equal(p.flying, true);
   assert.ok(Math.abs(p.vy + PLAYER.flySink) < 0.25, `glide sink should approach ${PLAYER.flySink}, vy=${p.vy}`);
   assert.ok(Math.abs(p.energy - glideEnergy) < 0.001, 'gliding must not spend energy');
   assert.ok(Math.abs(p.y - climbY) < 4, 'glide is gentle');
-  assert.ok(p.groundSpeed > 11 && p.groundSpeed < 14);
+  assert.ok(p.groundSpeed > 11 && p.groundSpeed < 14, `trim glide speed, got ${p.groundSpeed}`);
   const diveEnergy = p.energy;
-  step(p, 1.0, { forward: 1, descend: true });
+  step(p, 1.0, { descend: true });
   assert.ok(p.vy < -8, `expected a dive, vy=${p.vy}`);
   assert.ok(p.groundSpeed > PLAYER.flySpeed + 2);
   assert.ok(Math.abs(p.energy - diveEnergy) < 0.001, 'diving must not spend energy');
 });
 
-test('flight without direction input still drifts forward gently', () => {
+test('flight without direction input settles into a forward glide', () => {
   const p = makePlayer();
   takeOff(p);
   p.y = 40;
   const z0 = p.z;
   step(p, 1.5, {});
   assert.equal(p.flying, true);
-  assert.ok(p.z - z0 > 4, 'a glide should drift forward');
-  assert.ok(p.groundSpeed < 8);
+  assert.ok(p.z - z0 > 10, `a glide should travel forward, dz=${(p.z - z0).toFixed(1)}`);
+  assert.ok(p.groundSpeed > 9 && p.groundSpeed < 16, `glide speed should be ~trim, got ${p.groundSpeed}`);
+  assert.ok(p.vy < 0, 'a glide descends gently');
 });
 
 test('exhausted wings stop climbing but keep gliding', () => {
@@ -179,9 +180,8 @@ test('landing ends flight and returns the player to the ground', () => {
   const p = makePlayer();
   takeOff(p);
   p.y = 0.6;
-  p.vy = -2;
   p.energy = 50;
-  const events = step(p, 0.7, { forward: 1 });
+  const events = step(p, 1.1, { descend: true });
   assert.ok(events.includes('land'));
   assert.equal(p.grounded, true);
   assert.equal(p.flying, false);
@@ -201,7 +201,7 @@ test('sun-facing slopes create updrafts that let a glider rise for free', () => 
   glider.flying = true;
   glider.vy = 0;
   glider.energy = 77;
-  step(glider, 0.7, { forward: 1 }, slope);
+  step(glider, 0.7, {}, slope);
   assert.ok(glider.updraft > 0.4, `expected an updraft, got ${glider.updraft}`);
   assert.ok(glider.vy > 0.5, `updraft should lift the glider, vy=${glider.vy}`);
   assert.equal(glider.energy, 77, 'riding lift is free');
@@ -211,7 +211,7 @@ test('sun-facing slopes create updrafts that let a glider rise for free', () => 
   flatGlider.grounded = false;
   flatGlider.flying = true;
   flatGlider.vy = 0;
-  step(flatGlider, 0.7, { forward: 1 });
+  step(flatGlider, 0.7, {});
   assert.equal(flatGlider.updraft, 0);
   assert.ok(flatGlider.vy < 0, 'no lift over flat ground');
 });
@@ -284,17 +284,17 @@ test('diving then pulling up converts speed into altitude', () => {
   p.energy = 100;
 
   // Dive: trade altitude for airspeed.
-  step(p, 1.2, { forward: 1, descend: true });
-  const speedAfterDive = p.groundSpeed;
+  step(p, 1.2, { descend: true });
+  const speedAfterDive = p.speed;
   assert.ok(speedAfterDive > 16, `a dive should build speed, got ${speedAfterDive}`);
   assert.ok(p.vy < -8, `a dive should descend steeply, vy=${p.vy}`);
 
-  // Pull up: release the dive and let excess speed become lift.
+  // Pull up (S / forward = -1): release the dive and let excess speed become lift.
   let trough = p.y;
   let peak = p.y;
   let peakVy = 0;
   for (let i = 0; i < 120; i++) {
-    p.update(DT, { forward: 1, right: 0, jump: false, ascend: false, descend: false, sprint: false }, 0, FLAT, SUN, i * DT);
+    p.update(DT, { forward: -1, right: 0, jump: false, ascend: false, descend: false, sprint: false }, 0, FLAT, SUN, i * DT);
     if (p.y < trough) trough = p.y;
     if (p.y > peak) peak = p.y;
     if (p.vy > peakVy) peakVy = p.vy;
@@ -350,7 +350,7 @@ test('wind currents drift and lift a glider', () => {
   assist.wind = { sample: () => ({ x: 0, z: 6, y: 3 }) };
   const z0 = assist.z;
   const y0 = assist.y;
-  step(assist, 1.5, { forward: 1 });
+  step(assist, 1.5, {});
   assert.ok(assist.z - z0 > 14, `tailwind should carry the glider, dz=${(assist.z - z0).toFixed(1)}`);
   assert.ok(assist.y > y0 + 0.5, `thermal lift should raise the glider, dy=${(assist.y - y0).toFixed(2)}`);
   assert.ok(assist.airSpeed < assist.groundSpeed, 'ground speed includes the wind');
@@ -422,4 +422,95 @@ test('snapshot exposes the new momentum and stamina fields', () => {
   for (const key of ['stamina', 'airSpeed', 'diving', 'glideRatio', 'impact']) {
     assert.ok(key in snap, `snapshot missing ${key}`);
   }
+});
+
+/* ---- First-principles glider verification (spec scenarios A-G) ---- */
+
+test('an unpowered glide holds a 10-15:1 glide ratio', () => {
+  const p = makePlayer();
+  p.grounded = false;
+  p.flying = true;
+  p.y = 80;
+  p.vy = 0;
+  p.energy = 100;
+  step(p, 1.0, {}); // let the glide settle
+  const x0 = p.x;
+  const z0 = p.z;
+  const y0 = p.y;
+  step(p, 6.0, {});
+  const horizontal = Math.hypot(p.x - x0, p.z - z0);
+  const loss = y0 - p.y;
+  const ratio = horizontal / loss;
+  assert.ok(ratio >= 10 && ratio <= 15, `glide ratio ${ratio.toFixed(2)}:1 should be within 10-15:1`);
+});
+
+test('releasing Space after a climb smoothly glides forward instead of dropping', () => {
+  const p = makePlayer();
+  takeOff(p);
+  step(p, 1.3, { ascend: true });
+  const startY = p.y;
+  const startZ = p.z;
+  step(p, 2.0, {});
+  const travelled = p.z - startZ;
+  assert.ok(travelled > 12, `should travel forward after release, dz=${travelled.toFixed(1)}`);
+  assert.ok(p.y - startY > -4, `should not plummet, dy=${(p.y - startY).toFixed(2)}`);
+  assert.ok(p.vy > -3.5, `should settle into a glide, vy=${p.vy.toFixed(2)}`);
+  assert.ok(p.groundSpeed > 8, `should hold gliding speed, got ${p.groundSpeed.toFixed(1)}`);
+});
+
+test('banking produces a smooth curved turn', () => {
+  const p = makePlayer();
+  p.grounded = false;
+  p.flying = true;
+  p.y = 40;
+  p.vy = 0;
+  p.energy = 100;
+  step(p, 0.5, {});
+  const yaw0 = p.yaw;
+  const x0 = p.x;
+  step(p, 1.5, { right: 1 });
+  const turned = Math.abs(angleDelta(yaw0, p.yaw));
+  assert.ok(turned > 0.6, `turn should change heading, got ${turned.toFixed(2)} rad`);
+  assert.ok(Math.abs(p.x - x0) > 3, 'path should curve sideways');
+  assert.ok(p.bank > 0.1, 'should bank into the right turn');
+});
+
+test('an exhausted glider still glides with a good ratio', () => {
+  const p = makePlayer();
+  p.grounded = false;
+  p.flying = true;
+  p.y = 80;
+  p.vy = 0;
+  p.energy = 0;
+  step(p, 1.0, {});
+  const x0 = p.x;
+  const z0 = p.z;
+  const y0 = p.y;
+  step(p, 4.0, {});
+  const ratio = Math.hypot(p.x - x0, p.z - z0) / Math.max(0.01, y0 - p.y);
+  assert.ok(ratio >= 8, `exhausted glide ratio ${ratio.toFixed(1)}:1 should stay efficient`);
+  assert.ok(p.flying, 'should keep flying while gliding with no stamina');
+});
+
+test('flight trajectory is frame-rate independent', () => {
+  function run(dt) {
+    const p = makePlayer();
+    p.grounded = false;
+    p.flying = true;
+    p.y = 60;
+    p.vy = 0;
+    p.energy = 100;
+    const frames = Math.round(2 / dt);
+    for (let i = 0; i < frames; i++) {
+      const ascend = i < Math.round(0.6 / dt);
+      p.update(dt, { forward: 0, right: 0, jump: false, ascend, descend: false, sprint: false }, 0, FLAT, SUN, i * dt);
+    }
+    return p;
+  }
+  const a = run(1 / 30);
+  const b = run(1 / 60);
+  const c = run(1 / 120);
+  const d = (p, q) => Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z);
+  assert.ok(d(a, b) < 1.2, `30 vs 60 Hz drift ${d(a, b).toFixed(3)} m`);
+  assert.ok(d(b, c) < 0.6, `60 vs 120 Hz drift ${d(b, c).toFixed(3)} m`);
 });

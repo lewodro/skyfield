@@ -7,18 +7,52 @@ import { clamp, smoothstep } from './noise.js';
  * Heading convention: yaw 0 faces +Z; forward = (sin yaw, cos yaw),
  * screen-right = (-cos yaw, sin yaw).
  *
- * Flight is a momentum model, not a spectator hover:
- *   - gravity + wing lift + speed-dependent lift + drag set the vertical rate,
- *   - diving trades altitude for airspeed, releasing the dive turns that
- *     airspeed back into altitude (the "zoom climb" / soar),
- *   - banking comes from steering, wind currents drift and lift the glider,
- *   - powered climb (hold ascend) spends energy; ordinary gliding is free.
+ * FLIGHT MODEL
+ * ------------
+ * Flight is a glider described by ONE continuous velocity vector built from
+ * three state values: airspeed (m/s), flight-path pitch (rad, + up) and
+ * heading (yaw, rad). Every frame:
+ *
+ *   vx = speed * cos(pitch) * sin(yaw)
+ *   vy = speed * sin(pitch)
+ *   vz = speed * cos(pitch) * cos(yaw)
+ *
+ * so releasing Space can never zero the horizontal velocity or drop the
+ * character straight down. The four flight states all act on the same state:
+ *
+ *   powered  (Space)  pitch -> climbPitch, thrust adds energy, drains stamina
+ *   glide    (none)   pitch -> trim glide angle (-atan(D/L)), drag balances
+ *                     gravity along the path  =>  glide ratio = lift / drag
+ *   dive     (Shift)  pitch -> divePitch, gravity accelerates the descent
+ *   recover  (S)      pitch -> pullUpPitch, gravity trades speed for altitude
+ *   W                 gentle nose-down
+ *   A / D             banked turn (curved path, yaw rate = speed / turnRadius)
  *
  * Wind is optional and opt-in: game.js may attach
  *     player.wind = new WindField(terrain, seed)
  * and update() will sample it every frame. `new Player()` stays zero-arg and
  * windless (so tests run with no wind unless they attach one).
  */
+
+/* Tunable flight parameters — exposed for the dev tuning panel (?tune=1). */
+export const FLIGHT = {
+  minSpeed: 8,          // minimum gliding airspeed (m/s)
+  maxSpeed: 24,         // maximum airspeed (dive cap)
+  gravity: 22,          // gravity (m/s^2)
+  liftCoef: 0.1296,     // lift coefficient  (glide ratio = liftCoef / dragCoef)
+  dragCoef: 0.0108,     // drag coefficient  (quadratic drag at trim speed)
+  thrust: 15.0,         // powered climb acceleration (m/s^2)
+  pitchResponse: 3.2,   // how fast pitch eases toward its target (1/s)
+  speedRecovery: 1.0,   // how fast a steady glide recovers toward trim speed (1/s)
+  bankResponse: 5.0,    // how fast turning / banking responds (1/s)
+  turnRadius: 14,       // turn radius (m) — yaw rate = speed / turnRadius
+  climbPitch: 0.62,     // powered climb flight-path angle (rad)
+  divePitch: -0.72,     // Shift dive angle
+  nosePitch: -0.30,     // W gentle nose-down angle
+  pullUpPitch: 0.5,     // S pull-up angle
+  updraftLift: 3.0,     // vertical lift per unit updraft (m/s)
+  ceiling: 280
+};
 
 export const PLAYER = {
   // grounded movement
@@ -29,28 +63,13 @@ export const PLAYER = {
   jumpSpeed: 7.4,
   gravity: 22,
 
-  // flight trim speeds
-  flySpeed: 12.5,        // cruise airspeed
-  flyDiveSpeed: 19.5,    // dive target airspeed
-  flyAscendSpeed: 8.2,   // climb target airspeed (climbing bleeds speed)
-  flyClimb: 7.2,         // powered climb rate (m/s vertical)
-  flySink: 1.95,         // cruise sink rate (m/s)
-  flyDive: 11.5,         // dive sink rate (m/s)
-  diveSpeedGain: 0.12,   // extra airspeed per m/s of descent while diving
-
-  // momentum / aerodynamics
-  wingLift: 16.15,       // base wing lift that offsets gravity at cruise (m/s^2)
-  verticalDrag: 3.0,     // linear vertical drag (1/s)
-  liftK: 5.0,            // dynamic lift per m/s of excess speed (the soar)
-  climbAccel: 23.0,      // powered-climb control acceleration (m/s^2) — softened so a climb breathes in
-  diveAccel: 24.0,       // dive control acceleration, nose-down (m/s^2) — softened so a dive builds gradually
-  pullUpBleed: 1.2,      // speed -> altitude trade while soaring (1/s per m/s climb)
-  stallSpeed: 4.0,       // below this airspeed the wing stalls (m/s)
-  stallSink: 0.6,        // extra sink force while stalled (m/s^2)
-  updraftLift: 14.0,     // vertical lift per unit updraft (m/s^2)
-  glideRatio: 6.4,       // nominal lift/drag at cruise (informational)
-  turnRate: 2.0,         // flight turn authority (1/s)
-  glideDrag: 0.3,        // gentle airspeed decay while coasting above cruise (1/s) — a touch more momentum retention for the zoom-climb
+  // flight constants kept for compatibility/readouts
+  flySpeed: 13,          // nominal trim glide speed (m/s)
+  flyDiveSpeed: 24,      // dive cap
+  flyAscendSpeed: 12.2,  // nominal climb speed
+  flyClimb: 7.2,         // nominal powered climb rate
+  flySink: 1.08,         // nominal trim sink rate (speed / 12:1 glide ratio)
+  flyDive: 11.5,         // nominal dive sink rate
 
   // wind coupling (only when player.wind is attached)
   windCarry: 1.0,        // fraction of horizontal wind added to ground velocity
@@ -83,6 +102,13 @@ export function angleDelta(from, to) {
   if (d > Math.PI) d -= Math.PI * 2;
   if (d < -Math.PI) d += Math.PI * 2;
   return d;
+}
+
+function wrapAngle(a) {
+  a = a % (Math.PI * 2);
+  if (a > Math.PI) a -= Math.PI * 2;
+  if (a < -Math.PI) a += Math.PI * 2;
+  return a;
 }
 
 export function maxEnergyForLights(lights) {
@@ -122,16 +148,21 @@ export class Player {
     this.events = [];
     this.lastYawChange = 0;
 
-    // momentum / stamina state (read by game.js + UI, extended from the base)
+    // momentum / stamina state (read by game.js + UI)
     this.stamina = 1;        // normalized energy (0..1)
     this.airSpeed = 0;       // horizontal airspeed (m/s)
-    this.diving = false;     // currently nose-down
+    this.diving = false;     // currently nose-down (Shift held)
     this.glideRatio = 0;     // horizontal speed / sink while gliding
     this.impact = 0;         // landing impact (m/s at touchdown)
     this.wind = null;        // optional WindField instance (set by game.js)
     this.windVec = null;     // last sampled wind vector { x, z, y }
-    this.climbBlend = 0;     // smoothed climb-control authority (eases Space in/out)
-    this.diveBlend = 0;      // smoothed dive-control authority
+
+    // glider state: airspeed, flight-path pitch, yaw rate
+    this._flActive = false;
+    this._flSpeed = 0;
+    this._flPitch = 0;
+    this._flYawRate = 0;
+    this.pitch = 0;          // last flight-path pitch (readout)
 
     this._wasDiving = false;
     this._wasStalled = false;
@@ -156,6 +187,10 @@ export class Player {
     this.airSpeed = 0;
     this.diving = false;
     this.impact = 0;
+    this._flActive = false;
+    this._flSpeed = 0;
+    this._flPitch = 0;
+    this._flYawRate = 0;
     this.stamina = this.maxEnergy > 0 ? this.energy / this.maxEnergy : 0;
   }
 
@@ -172,6 +207,10 @@ export class Player {
     this.airSpeed = 0;
     this.diving = false;
     this.impact = 0;
+    this._flActive = false;
+    this._flSpeed = 0;
+    this._flPitch = 0;
+    this._flYawRate = 0;
   }
 
   setLights(lights) {
@@ -193,9 +232,28 @@ export class Player {
     this.stamina = this.maxEnergy > 0 ? this.energy / this.maxEnergy : 0;
   }
 
+  /* Enter flight from a jump/fall: seed the glider state from the current
+   * velocity so momentum is preserved (a fall becomes forward speed). */
+  _enterFlight() {
+    this._flActive = true;
+    const hs = Math.hypot(this.vx, this.vz);
+    let s = Math.hypot(this.vx, this.vy, this.vz);
+    s = clamp(s, FLIGHT.minSpeed, FLIGHT.maxSpeed);
+    this._flSpeed = s;
+    let pitch;
+    if (hs > 0.8) pitch = Math.atan2(this.vy, hs);
+    else if (this.vy > 0.8) pitch = FLIGHT.climbPitch;
+    else pitch = -Math.atan2(FLIGHT.dragCoef, FLIGHT.liftCoef);
+    this._flPitch = clamp(pitch, -1.1, 1.1);
+    if (hs > 0.8) this.yaw = Math.atan2(this.vx, this.vz);
+    this._flYawRate = 0;
+  }
+
   /*
    * controls: { forward, right, jump, ascend, descend, sprint, ... }
-   * jump is an edge-triggered press this frame; ascend/descend/sprint are held.
+   * On the ground: forward/right walk & strafe.
+   * In flight: forward = pitch (W nose-down, S pull-up), right = bank/turn,
+   * ascend = powered lift, descend = dive. jump is edge-triggered.
    */
   update(dt, controls, cameraYaw, terrain, sunDir, time) {
     dt = clamp(dt, 0, 0.05);
@@ -231,6 +289,7 @@ export class Player {
       this.vy = 0;
       this.flying = false;
       this.diving = false;
+      this._flActive = false;
       this.airTime = 0;
       this.jumpTime = 0;
 
@@ -281,6 +340,7 @@ export class Player {
       }
 
       if (this.flying) {
+        if (!this._flActive) this._enterFlight();
         const altitude = this.y - groundY;
 
         // --- wind currents (optional) ---
@@ -300,82 +360,54 @@ export class Player {
           const steep = clamp(slope * 4.4, 0, 1);
           slopeThermal = face * steep * (1 - smoothstep(22, 48, altitude)) * (1 - smoothstep(0.6, 2.5, altitude) * 0.25);
         }
-        // Wind thermals blend with the sun-slope lift into one updraft signal.
         const windThermal = clamp(wy, 0, 6) * PLAYER.windThermalScale;
         this.updraft = clamp(slopeThermal + windThermal, 0, 2);
-        const updraftForce = this.updraft * PLAYER.updraftLift;
 
-        const speedBefore = Math.hypot(this.vx, this.vz);
-        const climbing = ascendHeld && this.energy > 0;
-        const diving = descendHeld && !climbing;
+        // --- control intents ---
+        const powered = ascendHeld && this.energy > 0;
+        const diving = descendHeld && !powered;
         this.diving = diving;
+        const noseDown = forward > 0.2 && !powered && !diving;
+        const pullUp = forward < -0.2 && !powered && !diving;
+        const turnIn = right;
 
-        // Smooth control authority: powered ascent / dive ease in and out
-        // instead of snapping, so holding Space gives a graceful lift rather
-        // than a vertical impulse.
-        const blendRate = 1 - Math.exp(-6.0 * dt);
-        this.climbBlend += ((climbing ? 1 : 0) - this.climbBlend) * blendRate;
-        this.diveBlend += ((diving ? 1 : 0) - this.diveBlend) * blendRate;
-
-        // --- horizontal steering (drag toward a target airspeed) ---
-        let targetSpeed = PLAYER.flySpeed;
-        if (diving) targetSpeed = PLAYER.flyDiveSpeed + PLAYER.diveSpeedGain * clamp(-this.vy, 0, PLAYER.flyDive);
-        if (climbing) targetSpeed = PLAYER.flyAscendSpeed;
-
-        let tx = this.vx;
-        let tz = this.vz;
-        if (forward < -0.2 && inputMag > 0.1) {
-          // Airbrake: pull back to shed speed for a controlled approach.
-          targetSpeed = speedBefore * 0.5;
-          tx = mx * targetSpeed;
-          tz = mz * targetSpeed;
-        } else if (inputMag > 0.08) {
-          tx = mx * targetSpeed;
-          tz = mz * targetSpeed;
-        } else if (speedBefore < 5.4) {
-          // Gentle forward drift so a glide always feels like flying.
-          tx = f[0] * 4.6;
-          tz = f[1] * 4.6;
-        } else {
-          const keep = diving ? 1.12 : 0.985;
-          tx = this.vx * keep;
-          tz = this.vz * keep;
+        // --- pitch: ease toward the target flight-path angle ---
+        const L = FLIGHT.liftCoef;
+        const D = FLIGHT.dragCoef;
+        const trimPitch = -Math.atan2(D, Math.max(1e-4, L));
+        let targetPitch = trimPitch;
+        if (powered) targetPitch = FLIGHT.climbPitch;
+        else if (diving) targetPitch = FLIGHT.divePitch;
+        else if (noseDown) targetPitch = FLIGHT.nosePitch;
+        else if (pullUp) targetPitch = FLIGHT.pullUpPitch;
+        // Stall guard: a slow wing cannot hold a climb — ease back to a glide.
+        if (!powered && this._flSpeed < FLIGHT.minSpeed * 1.08 && targetPitch > trimPitch) {
+          targetPitch = trimPitch;
         }
+        this._flPitch += (targetPitch - this._flPitch) * (1 - Math.exp(-FLIGHT.pitchResponse * dt));
 
-        // Momentum: while gliding above cruise (after a dive), the excess
-        // airspeed is held with only gentle drag, so dynamic lift can convert
-        // it back into altitude instead of it vanishing into the steering.
-        let rate;
-        if (!diving && !climbing && inputMag > 0.08 && speedBefore > PLAYER.flySpeed) {
-          rate = PLAYER.glideDrag;
-        } else {
-          rate = diving ? 2.7 : PLAYER.turnRate;
+        // --- speed: gravity along the path + quadratic drag + powered thrust ---
+        let accel = -FLIGHT.gravity * Math.sin(this._flPitch) - D * this._flSpeed * this._flSpeed;
+        if (powered) accel += FLIGHT.thrust;
+        // A steady glide also eases toward its aerodynamic trim speed, so
+        // releasing Space after a climb settles into the glide briskly.
+        if (!powered && !diving && !pullUp) {
+          const trimSpeed = Math.sqrt(
+            (FLIGHT.gravity * Math.sin(Math.atan2(D, Math.max(1e-4, L)))) / Math.max(1e-5, D)
+          );
+          accel += (trimSpeed - this._flSpeed) * FLIGHT.speedRecovery;
         }
-        this.vx += (tx - this.vx) * (1 - Math.exp(-rate * dt));
-        this.vz += (tz - this.vz) * (1 - Math.exp(-rate * dt));
+        this._flSpeed += accel * dt;
 
-        // --- momentum vertical dynamics ---
-        const sh = Math.hypot(this.vx, this.vz);
-        // Excess speed beyond cruise becomes lift (the soar). Nose-down dives
-        // shed lift so the dive stays steep, then releasing converts the dive
-        // speed back into altitude.
-        const dynamicLift = diving ? 0 : PLAYER.liftK * Math.max(0, sh - PLAYER.flySpeed);
-        // A stalled wing sinks faster until airspeed recovers.
-        const stallSink = clamp(PLAYER.stallSpeed - sh, 0, PLAYER.stallSpeed) * PLAYER.stallSink;
+        // Arcade assists: never stall into a vertical drop while gliding, and
+        // never exceed the dive speed cap.
+        if (!diving && this._flSpeed < FLIGHT.minSpeed) {
+          this._flSpeed += (FLIGHT.minSpeed - this._flSpeed) * (1 - Math.exp(-6 * dt));
+        }
+        if (this._flSpeed > FLIGHT.maxSpeed) this._flSpeed = FLIGHT.maxSpeed;
 
-        const controlAccel = PLAYER.climbAccel * this.climbBlend - PLAYER.diveAccel * this.diveBlend;
-
-        const ay = -PLAYER.gravity
-          + PLAYER.wingLift
-          + dynamicLift
-          + updraftForce
-          - stallSink
-          + controlAccel
-          - PLAYER.verticalDrag * this.vy;
-        this.vy += ay * dt;
-
-        // --- energy: powered climb drains, gliding and diving are free ---
-        if (climbing) {
+        // --- energy: powered climb drains stamina; glide/dive/recovery free ---
+        if (powered) {
           this.energy = Math.max(0, this.energy - PLAYER.energyDrain * dt);
           if (this.energy <= 0) {
             this.energy = 0;
@@ -383,23 +415,32 @@ export class Player {
           }
         }
 
-        // --- speed -> altitude: while soaring (no power), bleed airspeed ---
-        if (!climbing && !diving && this.vy > 0 && sh > PLAYER.flySpeed) {
-          const bleed = PLAYER.pullUpBleed * this.vy * dt;
-          const ux = this.vx / (sh || 1);
-          const uz = this.vz / (sh || 1);
-          this.vx -= ux * bleed;
-          this.vz -= uz * bleed;
-        }
+        // --- steering: banked turns with angular damping (curved path) ---
+        const turnRateMax = clamp(this._flSpeed / Math.max(2, FLIGHT.turnRadius), 0.35, 2.2);
+        const wantYawRate = -turnIn * turnRateMax;
+        this._flYawRate += (wantYawRate - this._flYawRate) * (1 - Math.exp(-FLIGHT.bankResponse * dt));
+        this.yaw = wrapAngle(this.yaw + this._flYawRate * dt);
 
-        this._emitFlightEvents(climbing, diving, sh);
+        // --- derive the single continuous velocity vector from (speed, pitch, yaw) ---
+        const cosP = Math.cos(this._flPitch);
+        const sinP = Math.sin(this._flPitch);
+        this.vx = this._flSpeed * cosP * Math.sin(this.yaw);
+        this.vz = this._flSpeed * cosP * Math.cos(this.yaw);
+        this.vy = this._flSpeed * sinP + this.updraft * FLIGHT.updraftLift;
 
-        // The sky has a soft ceiling.
-        if (this.y > PLAYER.ceiling) {
-          const over = this.y - PLAYER.ceiling;
+        // --- soft ceiling ---
+        if (this.y > FLIGHT.ceiling) {
+          const over = this.y - FLIGHT.ceiling;
+          this._flPitch = Math.min(this._flPitch, -0.2 - over * 0.03);
           this.vy = Math.min(this.vy, -1.2 - over * 0.08);
         }
+
+        this.pitch = this._flPitch;
+
+        // State-transition events for audio/camera.
+        this._emitFlightEvents(powered, diving, this._flSpeed);
       }
+      this.pitch = this._flPitch;
 
       this.y += this.vy * dt;
       // If the terrain rose into us while flying or falling, land.
@@ -439,25 +480,28 @@ export class Player {
     this.stamina = this.maxEnergy > 0 ? clamp(this.energy / this.maxEnergy, 0, 1) : 0;
     this.glideRatio = this.flying && this.vy < 0 ? this.airSpeed / Math.max(0.1, -this.vy) : 0;
 
-    // Face travel direction when moving.
-    if (this.groundSpeed > 0.6) {
+    // Face travel direction when moving on the ground. In flight the heading is
+    // the glider's own steering state (don't chase the wind-blown ground track).
+    if (!this.flying && this.groundSpeed > 0.6) {
       const targetYaw = Math.atan2(this.groundVX, this.groundVZ);
       const rate = this.grounded ? 10 : 5.5;
       this.yaw = approachAngle(this.yaw, targetYaw, rate, dt);
       const rawYawChange = angleDelta(previousYaw, this.yaw) / Math.max(dt, 0.0001);
       // Low-pass the yaw rate so banking doesn't wobble on frame-to-frame noise.
       this.lastYawChange += (rawYawChange - this.lastYawChange) * (1 - Math.exp(-8 * dt));
+    } else if (this.flying) {
+      this.lastYawChange = this._flYawRate;
     } else {
       this.lastYawChange *= Math.exp(-6 * dt);
     }
 
     // Lean into turns while flying (bank/roll), and a touch when strafing on foot.
-    // Turning right (negative yaw delta) banks right (positive), matching the
-    // strafe term so roll always tips toward the inside of the turn.
+    // Turning right (negative yaw delta) banks right (positive).
     const targetBank = this.flying
-      ? clamp(-this.lastYawChange * 0.085 + right * 0.12, -0.55, 0.55)
+      ? clamp(-this._flYawRate * 0.55, -0.6, 0.6)
       : clamp(-this.lastYawChange * 0.02, -0.12, 0.12);
-    this.bank += (targetBank - this.bank) * (1 - Math.exp(-5.5 * dt));
+    const bankRate = this.flying ? FLIGHT.bankResponse : 5.5;
+    this.bank += (targetBank - this.bank) * (1 - Math.exp(-bankRate * dt));
 
     if (this.grounded && this.groundSpeed > 0.35) {
       this.walkPhase += this.groundSpeed * dt * 2.25;
@@ -480,6 +524,7 @@ export class Player {
     this.diving = false;
     this.updraft = 0;
     this.impact = impact;
+    this._flActive = false;
     // Smooth rollout: gentle landings keep most of their speed.
     const keep = clamp(1 - impact * 0.05, 0.4, 1);
     this.vx *= keep;
@@ -490,11 +535,11 @@ export class Player {
     }
   }
 
-  /* Transitions for later wiring (audio, particles, camera). */
-  _emitFlightEvents(climbing, diving, sh) {
-    const stalled = sh < PLAYER.stallSpeed;
-    const soaring = !climbing && !diving && this.vy > 1.5 && sh > PLAYER.flySpeed;
-    const gliding = !climbing && !diving && !stalled && !soaring;
+  /* Transitions for audio/camera. */
+  _emitFlightEvents(powered, diving, speed) {
+    const stalled = speed < FLIGHT.minSpeed * 0.95;
+    const soaring = !powered && !diving && this.vy > 1.5 && speed > FLIGHT.minSpeed;
+    const gliding = !powered && !diving && !stalled && !soaring;
     if (diving && !this._wasDiving) this.events.push('dive');
     if (stalled && !this._wasStalled) this.events.push('stall');
     if (soaring && !this._wasSoaring) this.events.push('soar');
@@ -528,7 +573,8 @@ export class Player {
       airSpeed: this.airSpeed,
       diving: this.diving,
       glideRatio: this.glideRatio,
-      impact: this.impact
+      impact: this.impact,
+      pitch: this.pitch
     };
   }
 }

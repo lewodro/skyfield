@@ -36,6 +36,12 @@ try {
     newJourney: () => game.newJourney(),
     game
   };
+  // Developer-only flight tuning environment (?tune=1). Never loaded in play.
+  if (params.has('tune')) {
+    import('./tune.js')
+      .then((mod) => mod.createFlightTuner({ game }))
+      .catch((error) => console.warn('[Skyfield] flight tuner failed:', error));
+  }
 } catch (error) {
   console.error('[Skyfield]', error);
   showFatal(error && error.message ? error.message : String(error));

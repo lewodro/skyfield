@@ -693,7 +693,7 @@ export class Game {
         this._maidenFlight = false;
         const tip = this._touchUI
           ? 'Hold Fly to climb · Dive to swoop · let go to glide on the wind'
-          : 'Hold Space to climb · Shift to dive · let go to glide on the wind';
+          : 'Hold Space to lift · release to glide · Shift dives · W/S pitch · A/D bank';
         this.ui.toast('You are flying', tip, 3600);
       }
     } else if (event === 'land') {
@@ -1101,7 +1101,7 @@ export class Game {
         key = 'flying';
         html = touch
           ? 'Hold <b>Fly</b> to rise <span class="hint-dot">·</span> <b>Dive</b> to swoop <span class="hint-dot">·</span> release to glide'
-          : 'Hold <kbd>Space</kbd> to rise <span class="hint-dot">·</span> <kbd>Shift</kbd> to dive <span class="hint-dot">·</span> release to glide free';
+          : 'Hold <kbd>Space</kbd> to lift <span class="hint-dot">·</span> <kbd>Shift</kbd> to dive <span class="hint-dot">·</span> <kbd>W</kbd>/<kbd>S</kbd> pitch <span class="hint-dot">·</span> <kbd>A</kbd>/<kbd>D</kbd> bank <span class="hint-dot">·</span> release to glide';
       }
     } else if (p.groundSpeed > 6.4) {
       key = 'run';
