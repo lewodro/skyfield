@@ -47,16 +47,22 @@
         <button id="photoBtn" class="icon-btn" type="button" title="Photo mode (P)" aria-label="Photo mode">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 8.2h3l1.4-2.2h8.2l1.4 2.2h3v10.3h-17z"/><circle cx="12" cy="13.1" r="3.3"/></svg>
         </button>
+        <button id="controlsBtn" class="icon-btn" type="button" title="Controls" aria-label="Open controls">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.3 9.3a2.8 2.8 0 1 1 3.9 2.6c-.7.35-1 .8-1 1.6"/><circle cx="12" cy="16.9" r="0.4"/></svg>
+        </button>
         <button id="settingsBtn" class="icon-btn" type="button" title="Settings" aria-label="Open settings">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17" r="2"/></svg>
         </button>
       </div>
     </header>
 
+    <!-- Minimal flight-energy indicator: a single ember + hairline gauge that
+         wakes when energy is spent or low, and sleeps when the wings are full.
+         No permanent altitude/speed/lift dashboard. -->
     <div class="hud-left">
-      <section class="flight-card" id="flightCard" aria-label="Flight and energy">
+      <section class="flight-card" id="flightCard" aria-label="Flight energy">
         <div class="energy-main">
-          <div class="energy-orb" id="energyOrb" aria-hidden="true"><span>✦</span></div>
+          <span class="energy-orb" id="energyOrb" aria-hidden="true"><span>✦</span></span>
           <div class="energy-body">
             <div class="energy-head"><span id="stateLabel">Resting</span><span id="energyNum">100</span></div>
             <div class="energy-track" role="meter" aria-label="Flight energy" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" id="energyTrack">
@@ -65,34 +71,22 @@
             <div class="energy-foot"><span id="lightsLabel">0 lights</span><span id="nextLight">first gift at 5 lights</span></div>
           </div>
         </div>
-        <div class="readouts">
-          <div class="ro"><span>Altitude</span><b id="altValue">0 m</b></div>
-          <div class="ro"><span>Speed</span><b id="speedValue">0 m/s</b></div>
-          <div class="ro"><span>Lift</span><b id="liftValue">—</b></div>
-        </div>
-        <div class="flight-strip" aria-hidden="true">
-          <span class="strip-item"><span>Air</span><b id="airValue">—</b></span>
-          <span class="strip-item"><span>Glide</span><b id="glideValue">—</b></span>
-        </div>
         <div class="souls" id="souls" aria-label="Connected souls" hidden>
           <span class="souls-cap">Bonded</span>
           <span class="souls-orbit" id="soulsOrbit" aria-hidden="true"></span>
           <b id="soulsCount">0</b>
         </div>
       </section>
+      <!-- Retired telemetry reads — IDs are part of the UI contract and are
+           kept, but no longer rendered as a dashboard. -->
+      <div class="telemetry" hidden aria-hidden="true">
+        <span id="altValue"></span>
+        <span id="speedValue"></span>
+        <span id="liftValue"></span>
+      </div>
     </div>
 
     <div id="hint" class="hint" role="status" aria-live="polite"></div>
-
-    <div class="key-dock" id="keyDock" aria-hidden="true">
-      <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></span><em>Walk &amp; steer</em>
-      <span><kbd class="wide">Space</kbd></span><em>Jump · fly · rise</em>
-      <span><kbd class="wide">Shift</kbd></span><em>Run · dive</em>
-      <span><kbd>E</kbd></span><em>Sing to the field</em>
-      <span><kbd>Drag</kbd></span><em>Look around</em>
-      <span><kbd>P</kbd></span><em>Photo mode</em>
-      <span><kbd>C</kbd></span><em>Center camera</em>
-    </div>
 
     <div id="touch" class="touch" aria-hidden="true">
       <div id="stick" class="stick"><div id="knob" class="knob"></div></div>
@@ -124,6 +118,12 @@
         <section class="panel-section">
           <h3>Time of day</h3>
           <div id="moodGrid" class="mood-grid" role="group" aria-label="Time of day"></div>
+        </section>
+
+        <section class="panel-section">
+          <h3>Atmosphere</h3>
+          <div id="effectsList" class="effects-list"></div>
+          <p class="panel-note" id="effectsNote">Ambient motes, pollen and weather. A mood may raise these; your setting holds until you reset.</p>
         </section>
 
         <section class="panel-section">
@@ -199,6 +199,47 @@
         </section>
       </div>
     </aside>
+
+    <div id="controlsScrim" class="panel-scrim"></div>
+    <aside id="controls" class="controls" aria-label="Controls" aria-hidden="true">
+      <header class="controls-head">
+        <div>
+          <p class="eyebrow">Controls</p>
+          <h2>Move through the field</h2>
+        </div>
+        <button id="controlsClose" class="icon-btn" type="button" aria-label="Close controls">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+      <div class="controls-body">
+        <section class="controls-group">
+          <h3>On foot</h3>
+          <ul>
+            <li><span class="keys"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></span><span>Walk &amp; steer</span></li>
+            <li><span class="keys"><kbd class="wide">Shift</kbd></span><span>Run</span></li>
+            <li><span class="keys"><kbd>E</kbd></span><span>Sing to the field</span></li>
+          </ul>
+        </section>
+        <section class="controls-group">
+          <h3>Flight</h3>
+          <ul>
+            <li><span class="keys"><kbd class="wide">Space</kbd></span><span>Jump · hold to fly</span></li>
+            <li><span class="keys"><kbd class="wide">Shift</kbd></span><span>Dive</span></li>
+            <li><span class="keys"><em>release</em></span><span>Glide on the wind</span></li>
+          </ul>
+        </section>
+        <section class="controls-group">
+          <h3>View &amp; more</h3>
+          <ul>
+            <li><span class="keys"><kbd>Drag</kbd></span><span>Look around</span></li>
+            <li><span class="keys"><kbd>C</kbd></span><span>Center camera</span></li>
+            <li><span class="keys"><kbd>P</kbd></span><span>Photo mode</span></li>
+            <li><span class="keys"><kbd>M</kbd></span><span>Sound</span></li>
+          </ul>
+        </section>
+        <p class="controls-note">On touch, drag the left stick to walk · hold <b>Fly</b> to rise · <b>Dive</b> to swoop · drag the view to look around.</p>
+      </div>
+    </aside>
   </div>
 
   <section id="loading" class="veil" aria-label="Skyfield loading screen">
@@ -206,29 +247,12 @@
       <span class="veil-sun"></span>
       <span class="veil-haze h1"></span>
       <span class="veil-haze h2"></span>
-      <svg class="veil-ridges" viewBox="0 0 1440 520" preserveAspectRatio="none">
-        <defs>
-          <linearGradient id="ridgeFar" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stop-color="#3a3146"/><stop offset="1" stop-color="#191b27"/>
-          </linearGradient>
-          <linearGradient id="ridgeMid" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stop-color="#222a2b"/><stop offset="1" stop-color="#0f1418"/>
-          </linearGradient>
-          <linearGradient id="ridgeNear" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stop-color="#131c18"/><stop offset="1" stop-color="#070b0b"/>
-          </linearGradient>
-        </defs>
-        <path fill="url(#ridgeFar)" d="M0 300 C 120 250 210 220 330 250 C 450 280 520 190 650 178 C 780 166 860 250 980 236 C 1100 222 1180 150 1300 168 C 1370 178 1410 210 1440 222 L1440 520 L0 520 Z"/>
-        <path fill="url(#ridgeMid)" d="M0 370 C 140 330 230 350 350 316 C 470 282 560 322 690 300 C 820 278 900 336 1030 318 C 1160 300 1260 256 1440 300 L1440 520 L0 520 Z"/>
-        <path fill="url(#ridgeNear)" d="M0 432 C 170 400 280 426 420 396 C 560 366 650 410 800 388 C 950 366 1080 410 1210 392 C 1310 378 1390 396 1440 404 L1440 520 L0 520 Z"/>
-      </svg>
       <span class="veil-grain"></span>
     </div>
     <div class="veil-content">
       <p class="eyebrow">An endless field above the clouds</p>
       <h1 class="veil-title" aria-label="Skyfield">
-        <span class="title-word" aria-hidden="true">Sky</span>
-        <em class="title-word title-word--em" aria-hidden="true">field</em>
+        <span class="title-word" aria-hidden="true">Sky</span><em class="title-word title-word--em" aria-hidden="true">field</em>
       </h1>
       <p class="veil-tagline">Walk the enormous hills. Chase the light. When the ground falls away, hold on and rise.</p>
 
@@ -242,13 +266,6 @@
           <span>Take flight</span>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
         </button>
-        <dl class="intro-keys">
-          <div><dt><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></dt><dd>Walk and steer</dd></div>
-          <div><dt><kbd class="wide">Space</kbd> hold</dt><dd>Jump, then fly. Release to glide</dd></div>
-          <div><dt><kbd class="wide">Shift</kbd></dt><dd>Run on foot · dive in flight</dd></div>
-          <div><dt><kbd>E</kbd> <kbd>P</kbd> <kbd>drag</kbd></dt><dd>Sing · photo mode · look around</dd></div>
-        </dl>
-        <p class="intro-touch">Drag the left stick to walk · Hold <b>Fly</b> to jump and rise · <b>Dive</b> to swoop down · Drag the view to look around</p>
         <p class="intro-foot" id="introMeta">Seed 4242 · Golden hour · Gather light motes to refill your wings</p>
       </div>
 
@@ -263,8 +280,9 @@
 
   <script>
     // Prime the entrance: hide the wordmark above the viewport before paint so
-    // it can descend. Skipped under prefers-reduced-motion (title renders in
-    // place). Without JS this never runs, so the wordmark stays visible.
+    // it can descend as one object. Skipped under prefers-reduced-motion (the
+    // title renders in place). Without JS this never runs, so the wordmark
+    // stays visible.
     try {
       if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
         var veilEl = document.getElementById('loading');

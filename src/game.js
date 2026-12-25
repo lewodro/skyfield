@@ -15,8 +15,7 @@ import { World } from './world.js';
 import { Player, PLAYER } from './player.js';
 import { createAvatar } from './avatar.js';
 import { CameraRig } from './camera.js';
-import { MoteField, Bursts, PollenField } from './motes.js';
-import { createWeather } from './weather.js';
+import { Atmosphere } from './particles.js';
 import { InteractionField, INTERACTION_DEFAULTS } from './interaction.js';
 import { QUALITY, QUALITY_ORDER, pickInitialQuality } from './quality.js';
 import { Input } from './input.js';
@@ -24,7 +23,6 @@ import { AudioEngine } from './audio.js';
 import { UI, SETTINGS_DEFAULTS, SETTINGS_LIMITS } from './ui.js';
 import { WindField } from './windfield.js';
 import { createSouls } from './souls.js';
-import { createAtmos } from './atmos.js';
 import { clamp } from './noise.js';
 
 const STORAGE = {
@@ -277,16 +275,18 @@ export class Game {
     this.post = createPost(this.renderer, { bloom: this.quality.bloom, msaa: msaaFor(this.qualityKey) });
     this.post.setBloom(!!this.quality.bloom);
 
-    this.motes = new MoteField(this.scene, this.terrain, shared);
-    this.motes.setRadius(this.quality.motesRadius);
-    this.bursts = new Bursts(this.scene, shared);
-    this.pollen = new PollenField(this.scene, shared);
-    this.atmos = createAtmos(this.scene, shared, {});
-    this.atmos.setDetail(this.qualityKey === 'high' ? 1 : this.qualityKey === 'medium' ? 0.75 : this.qualityKey === 'low' ? 0.5 : 0.3);
-    this.weather = createWeather(this.scene, this.terrain, shared, {
+    this.atmosphere = new Atmosphere(this.scene, shared, {
+      terrain: this.terrain,
+      qualityKey: this.qualityKey,
       onThunder: (intensity, delay) => this.audio.thunder(intensity, delay)
     });
-    this.weather.setQuality(this.qualityKey);
+    this.atmosphere.setOrigin(startOriginX, startOriginZ);
+    this.motes = this.atmosphere.motes;
+    this.bursts = this.atmosphere.bursts;
+    this.weather = this.atmosphere.weather;
+    this.pollen = this.atmosphere.pollen;
+    this.atmos = this.atmosphere.atmos;
+    this.motes.setRadius(this.quality.motesRadius);
     this.avatar = createAvatar(this.scene, shared);
     this.rig = new CameraRig(this.camera, this.terrain);
     this.rig.baseFov = this.settings.fov;
@@ -309,10 +309,12 @@ export class Game {
       getPlayer: () => this.player,
       windField: this.windField,
       bursts: this.bursts,
-      audio: this.audio
+      audio: this.audio,
+      world: this.world
     });
     this.souls.onConnect = (soul) => this._onSoulConnect(soul);
     this.souls.onAllConnected = (info) => this._onSoulsConnected(info);
+    this.souls.onAwaken = (info) => this._onAwaken(info);
 
     this.input = new Input({
       canvas,
@@ -339,7 +341,9 @@ export class Game {
       onNewJourney: () => this.newJourney(),
       onToggleMute: () => this.toggleMute(),
       onPhoto: () => this.togglePhoto(),
-      onSettingsOpen: () => this._syncInput()
+      onSettingsOpen: () => this._syncInput(),
+      onControlsOpen: () => this._syncInput(),
+      onEffect: (name, level) => this.atmosphere.setEffect(name, level)
     }, {
       moods: MOOD_ORDER.map((key) => MOODS[key]),
       qualities: QUALITY_ORDER.map((key) => QUALITY[key]),
@@ -349,6 +353,7 @@ export class Game {
     this.ui.setSeed(this.seed);
     this.ui.setMood(this.moodKey);
     this.ui.setQuality(this.qualityKey);
+    this.ui.setEffects(this.atmosphere.getEffects());
     this.ui.setMuted(this.muted);
     this.ui.setProgress(0, 'Shaping hills…');
 
@@ -467,11 +472,9 @@ export class Game {
     this.world.setQuality(key);
     this.post.setBloom(!!this.quality.bloom);
     this.post.setMsaa(msaaFor(key));
-    this.motes.setRadius(this.quality.motesRadius);
     this.sky.setClouds(this.quality.clouds);
     this.sky.setDetail(key !== 'minimal');
-    this.weather.setQuality(key);
-    this.atmos.setDetail(key === 'high' ? 1 : key === 'medium' ? 0.75 : key === 'low' ? 0.5 : 0.3);
+    this.atmosphere.setQuality(key);
     this.ui.setQuality(key);
     this.resize(true);
     this._markSettingsDirty();
@@ -815,6 +818,23 @@ export class Game {
     this.bursts.spawn(this.player.x, this.player.y + 1, this.player.z, 30, 4.2);
   }
 
+  _onAwaken(info) {
+    this.audio.soulConnect();
+    this.rig.setMoment('awakening', 4);
+    this.ui.toast('A field awakens', 'The grass remembers, and a river of wind opens', 4200);
+    if (info.windRiver) {
+      this.windField.activateRiver(
+        info.windRiver.cx, info.windRiver.cz, info.windRiver.radius,
+        info.windRiver.dirX, info.windRiver.dirZ, info.windRiver.strength,
+        info.windRiver.lifetime, info.windRiver.updraft
+      );
+    }
+    if (info.sanctuary) {
+      this.bursts.spawn(info.sanctuary.x, info.sanctuary.y + 1, info.sanctuary.z, 40, 5);
+    }
+    this._journeyDirty = true;
+  }
+
   _rebaseIfNeeded() {
     const origin = this.world.origin;
     if (Math.abs(this.player.x - origin.x) > REBASE_DISTANCE || Math.abs(this.player.z - origin.z) > REBASE_DISTANCE) {
@@ -964,9 +984,9 @@ export class Game {
 
     const halfFov = THREE.MathUtils.degToRad(this.camera.fov * 0.5);
     const pointScale = this.post.height / (2 * Math.tan(halfFov));
-    this.motes.update(p.x, p.z, this.time, pointScale * 0.52);
+    this.atmosphere.setOrigin(origin.x, origin.z);
+    this.atmosphere.update(p, dt, pointScale * 0.52, this.camera, this.time, this.moodNow, this.cameraAbs);
     this.souls.update(p, dt, pointScale * 0.52);
-    this.atmos.update(p, dt, pointScale * 0.52, this.camera);
 
     const groundY = this.terrain.heightAt(p.x, p.z);
     this.avatar.update({
@@ -984,18 +1004,15 @@ export class Game {
       lastLanding: p.lastLanding,
       diving: p.diving,
       airSpeed: p.airSpeed,
-      soulInteraction: 0,
+      soulInteraction: this.souls ? this.souls.soulInteraction : 0,
       time: this.time,
       origin,
       groundY
     }, dt);
 
     this.interaction.update(this.time);
-    this.bursts.update(dt, pointScale * 0.7);
-    this.pollen.update(this.cameraAbs.x, this.cameraAbs.y - 1.5, this.cameraAbs.z, this.post.height / 900);
     this.sky.update(this.camera);
-    this.weather.update(dt, this.camera, this.cameraAbs, p, this.moodNow, this.time, this.post.height);
-    const flash = this.weather.flash;
+    const flash = this.atmosphere.flash;
     if (flash > 0.001) {
       this.hemi.intensity += flash * 1.0;
       this.sun.intensity += flash * 1.5;
@@ -1206,7 +1223,7 @@ export class Game {
       lastGrounded: { ...this.lastGrounded },
       motes: this.motes.motes.length,
       bursts: this.bursts.particles.length,
-      souls: this.souls ? { count: this.souls.count, connected: this.souls.connected, total: this.souls.total } : null,
+      souls: this.souls ? { count: this.souls.count, connected: this.souls.connected, total: this.souls.total, bondCount: this.souls.bondCount, bondLevel: this.souls.bondLevel } : null,
       errors: this.errors.slice(),
       hint: this.ui ? this.ui.el.hint.textContent : '',
       veilVisible: this.ui ? !this.ui.el.veil.hidden : true,

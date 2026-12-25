@@ -2,6 +2,11 @@
  * DOM interface for Skyfield: veil/loading, HUD, settings panel, toasts
  * and photo mode. This module knows nothing about Three.js; the game tells
  * it what to show and it calls back through the handlers object.
+ *
+ * Redesigned as a minimal, editorial, cinematic interface: a single ember
+ * gauge (no permanent telemetry), contextual hints, an atmospheric settings
+ * panel and a reopenable controls menu. The atmosphere/particle effects
+ * section is populated by `setEffects()` and reports through `onEffect`.
  */
 
 const $ = (id) => document.getElementById(id);
@@ -61,12 +66,13 @@ function linearToCss(rgb) {
 }
 
 export class UI {
-  constructor(handlers, { moods, qualities, settings }) {
+  constructor(handlers, { moods, qualities, settings, effects }) {
     this.handlers = handlers || {};
     this.moods = moods || [];
     this.qualities = qualities || [];
     this.moodMap = new Map(this.moods.map((m) => [m.key, m]));
     this.settingsOpen = false;
+    this.controlsOpen = false;
     this.photo = false;
     this._hint = '';
     this._toastTimer = 0;
@@ -74,6 +80,8 @@ export class UI {
     this._mood = '';
     this._idleTimer = 0;
     this._idleDelay = 5000;
+    this.effectInputs = [];
+    this.effectOutputs = new Map();
     this._armIdle = this._armIdle.bind(this);
     this._onActivity = () => { this._setIdle(false); this._armIdle(); };
 
@@ -93,12 +101,15 @@ export class UI {
       moodLabel: $('moodLabel'),
       soundBtn: $('soundBtn'),
       photoBtn: $('photoBtn'),
+      controlsBtn: $('controlsBtn'),
       settingsBtn: $('settingsBtn'),
       moodGrid: $('moodGrid'),
       qualityRow: $('qualityRow'),
       qualityNote: $('qualityNote'),
       resetSettings: $('resetSettings'),
       newJourney: $('newJourney'),
+      effectsList: $('effectsList'),
+      effectsNote: $('effectsNote'),
       flightCard: $('flightCard'),
       energyOrb: $('energyOrb'),
       energyNum: $('energyNum'),
@@ -110,8 +121,6 @@ export class UI {
       altValue: $('altValue'),
       speedValue: $('speedValue'),
       liftValue: $('liftValue'),
-      airValue: $('airValue'),
-      glideValue: $('glideValue'),
       souls: $('souls'),
       soulsOrbit: $('soulsOrbit'),
       soulsCount: $('soulsCount'),
@@ -121,7 +130,10 @@ export class UI {
       toastSub: $('toastSub'),
       panel: $('panel'),
       panelScrim: $('panelScrim'),
-      panelClose: $('panelClose')
+      panelClose: $('panelClose'),
+      controls: $('controls'),
+      controlsScrim: $('controlsScrim'),
+      controlsClose: $('controlsClose')
     };
 
     this.rangeInputs = Array.from(document.querySelectorAll('input[data-setting]'));
@@ -135,6 +147,7 @@ export class UI {
     this._bind();
     this._bindIdle();
     this.setSettings(settings || SETTINGS_DEFAULTS);
+    if (effects) this.setEffects(effects);
   }
 
   /* HUD fades when the traveller rests: pointer/key/touch activity restores. */
@@ -149,7 +162,7 @@ export class UI {
   _armIdle() {
     clearTimeout(this._idleTimer);
     this._idleTimer = setTimeout(() => {
-      if (this.settingsOpen || this.photo) {
+      if (this.settingsOpen || this.controlsOpen || this.photo) {
         this._armIdle();
         return;
       }
@@ -199,6 +212,82 @@ export class UI {
     }
   }
 
+  /*
+   * Build the ambient-particles / weather controls from the game's effect list:
+   *   [{ name, label, level, defaultLevel }]
+   * Each effect is a slim 0..1 slider reporting back through
+   * `handlers.onEffect(name, level)` (optional — game.js provides it once the
+   * `atmosphere` controller is wired).
+   */
+  _buildEffects(effects) {
+    const list = this.el.effectsList;
+    if (!list) return;
+    list.textContent = '';
+    this.effectInputs = [];
+    this.effectOutputs = new Map();
+    for (const e of effects || []) {
+      if (!e || !e.name) continue;
+      const name = e.name;
+      const label = e.label || e.name;
+
+      const row = document.createElement('label');
+      row.className = 'effect-row';
+
+      const head = document.createElement('span');
+      head.className = 'effect-head';
+      const title = document.createElement('span');
+      title.textContent = label;
+      const out = document.createElement('output');
+      out.dataset.effectOut = name;
+      head.append(title, out);
+
+      const input = document.createElement('input');
+      input.type = 'range';
+      input.min = '0';
+      input.max = '1';
+      input.step = '0.05';
+      input.dataset.effect = name;
+      input.setAttribute('aria-label', label);
+
+      const level = typeof e.level === 'number' ? e.level : (typeof e.defaultLevel === 'number' ? e.defaultLevel : 0);
+      input.value = String(level);
+
+      input.addEventListener('input', () => {
+        const value = parseFloat(input.value);
+        this._paintEffect(input, value);
+        if (this.handlers.onEffect) this.handlers.onEffect(name, value);
+      });
+
+      row.append(head, input);
+      list.appendChild(row);
+      this.effectInputs.push(input);
+      this.effectOutputs.set(name, out);
+      this._paintEffect(input, level);
+    }
+  }
+
+  _paintEffect(input, value) {
+    const pct = Math.min(100, Math.max(0, value * 100));
+    input.style.setProperty('--fill', `${pct.toFixed(1)}%`);
+    const out = this.effectOutputs.get(input.dataset.effect);
+    if (out) out.textContent = value <= 0 ? 'Off' : Math.round(value * 100) + '%';
+  }
+
+  /* Populate / refresh the atmosphere controls (game.js calls this once the
+   * atmosphere controller is available, passing `atmosphere.getEffects()`). */
+  setEffects(effects) {
+    this._buildEffects(effects || []);
+  }
+
+  /* Reflect one effect's current level (e.g. after a mood preset change). */
+  setEffect(name, level) {
+    const input = this.effectInputs.find((i) => i.dataset.effect === name);
+    if (!input) return;
+    const value = Math.min(1, Math.max(0, Number(level) || 0));
+    input.value = String(value);
+    this._paintEffect(input, value);
+  }
+
   _bind() {
     const h = this.handlers;
     this.el.beginBtn.addEventListener('click', () => { if (h.onBegin) h.onBegin(); });
@@ -211,6 +300,14 @@ export class UI {
     });
     this.el.panelClose.addEventListener('click', () => this._closeSettings());
     this.el.panelScrim.addEventListener('click', () => this._closeSettings());
+    if (this.el.controlsBtn) {
+      this.el.controlsBtn.addEventListener('click', () => {
+        this.showControls(!this.controlsOpen);
+        if (h.onControlsOpen) h.onControlsOpen(this.controlsOpen);
+      });
+    }
+    if (this.el.controlsClose) this.el.controlsClose.addEventListener('click', () => this._closeControls());
+    if (this.el.controlsScrim) this.el.controlsScrim.addEventListener('click', () => this._closeControls());
     if (this.el.resetSettings) {
       this.el.resetSettings.addEventListener('click', () => { if (h.onResetSettings) h.onResetSettings(); });
     }
@@ -225,7 +322,11 @@ export class UI {
       });
     }
     window.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && this.settingsOpen) {
+      if (event.key !== 'Escape') return;
+      if (this.controlsOpen) {
+        event.preventDefault();
+        this._closeControls();
+      } else if (this.settingsOpen) {
         event.preventDefault();
         this._closeSettings();
       }
@@ -235,6 +336,11 @@ export class UI {
   _closeSettings() {
     this.showSettings(false);
     if (this.handlers.onSettingsOpen) this.handlers.onSettingsOpen(false);
+  }
+
+  _closeControls() {
+    this.showControls(false);
+    if (this.handlers.onControlsOpen) this.handlers.onControlsOpen(false);
   }
 
   _paintRange(input, value) {
@@ -354,45 +460,53 @@ export class UI {
     }
   }
 
+  /*
+   * Minimal flight HUD. Every field is optional. The indicator only wakes
+   * (`is-awake`) while energy is being spent or is low; when the wings are
+   * full and the traveller is grounded it fades to a faint ember.
+   */
   setHud(data) {
+    data = data || {};
     const el = this.el;
-    el.stateLabel.textContent = data.stateLabel;
-    el.energyNum.textContent = String(Math.max(0, Math.round(data.energy)));
-    const pct = data.maxEnergy > 0 ? Math.min(100, Math.max(0, (data.energy / data.maxEnergy) * 100)) : 0;
+
+    if (data.stateLabel !== undefined) el.stateLabel.textContent = data.stateLabel;
+    const energy = Number(data.energy ?? 0);
+    const maxEnergy = Number(data.maxEnergy ?? 100);
+    const pct = maxEnergy > 0 ? Math.min(100, Math.max(0, (energy / maxEnergy) * 100)) : 0;
+    el.energyNum.textContent = String(Math.max(0, Math.round(energy)));
     el.energyFill.style.width = pct.toFixed(1) + '%';
     el.energyOrb.style.setProperty('--energy', pct.toFixed(1));
-    el.energyTrack.setAttribute('aria-valuemax', String(Math.round(data.maxEnergy)));
-    el.energyTrack.setAttribute('aria-valuenow', String(Math.max(0, Math.round(data.energy))));
-    el.lightsLabel.textContent = data.lights === 1 ? '1 light' : `${data.lights} lights`;
+    el.energyTrack.setAttribute('aria-valuemax', String(Math.round(maxEnergy)));
+    el.energyTrack.setAttribute('aria-valuenow', String(Math.max(0, Math.round(energy))));
 
-    const toNext = 5 - (data.lights % 5);
-    if (data.maxEnergy >= 180) {
+    const lights = Number(data.lights ?? 0);
+    el.lightsLabel.textContent = lights === 1 ? '1 light' : `${lights} lights`;
+    const toNext = 5 - (lights % 5);
+    if (maxEnergy >= 180) {
       el.nextLight.textContent = 'lantern full · +10 lights';
-    } else if (data.lights === 0) {
+    } else if (lights === 0) {
       el.nextLight.textContent = 'first gift at 5 lights';
     } else {
       el.nextLight.textContent = `${toNext} more → +10 max`;
     }
 
-    el.altValue.textContent = `${Math.round(data.altitude)} m`;
-    el.speedValue.textContent = `${data.speed.toFixed(1)} m/s`;
-    const lifting = data.updraft > 0.18;
-    el.liftValue.textContent = lifting ? `+${Math.round(data.updraft * 100)}%` : '—';
-    el.liftValue.classList.toggle('lifting', lifting);
+    // Retired telemetry reads — IDs are part of the contract but no longer
+    // rendered as a dashboard.
+    if (el.altValue && data.altitude !== undefined) el.altValue.textContent = `${Math.round(data.altitude)} m`;
+    if (el.speedValue && data.speed !== undefined) el.speedValue.textContent = `${data.speed.toFixed(1)} m/s`;
+    if (el.liftValue) {
+      const lifting = (data.updraft ?? 0) > 0.18;
+      el.liftValue.textContent = lifting ? `+${Math.round((data.updraft ?? 0) * 100)}%` : '—';
+      el.liftValue.classList.toggle('lifting', lifting);
+    }
 
+    const low = maxEnergy > 0 && energy / maxEnergy < 0.2;
+    const awake = !!data.flying || low || energy <= 0.05 || (maxEnergy > 0 && energy < maxEnergy - 0.5);
     el.flightCard.classList.toggle('flying', !!data.flying);
-    el.flightCard.classList.toggle('low', data.energy / data.maxEnergy < 0.2);
-    el.energyOrb.classList.toggle('empty', data.energy <= 0.05);
+    el.flightCard.classList.toggle('low', low);
+    el.flightCard.classList.toggle('is-awake', awake);
+    el.energyOrb.classList.toggle('empty', energy <= 0.05);
 
-    /*
-     * Optional HUD fields (all are optional so the existing setHud call keeps
-     * working unchanged):
-     *   stamina    number 0..1  — normalized energy (drives the ember ring)
-     *   airSpeed   number m/s   — horizontal airspeed, shown in the flight strip
-     *   diving     boolean      — nose-down dive, adds a .diving state to the card
-     *   souls      number       — connected souls (renders the bonded constellation)
-     *   glideRatio number       — horizontal speed / sink, shown while gliding
-     */
     if (typeof data.stamina === 'number') {
       const stamina = Math.min(1, Math.max(0, data.stamina));
       el.energyOrb.style.setProperty('--stamina', stamina.toFixed(3));
@@ -400,12 +514,6 @@ export class UI {
     }
     if (typeof data.diving === 'boolean') {
       el.flightCard.classList.toggle('diving', data.diving);
-    }
-    if (el.airValue && typeof data.airSpeed === 'number') {
-      el.airValue.textContent = `${data.airSpeed.toFixed(1)} m/s`;
-    }
-    if (el.glideValue && typeof data.glideRatio === 'number') {
-      el.glideValue.textContent = data.glideRatio > 0 ? data.glideRatio.toFixed(1) : '—';
     }
     if (typeof data.souls === 'number') {
       this._renderSouls(Math.max(0, Math.round(data.souls)));
@@ -463,10 +571,11 @@ export class UI {
   }
 
   /* ---------------------------------------------------------------- */
-  /* Panel / photo                                                    */
+  /* Panel / controls / photo                                         */
   /* ---------------------------------------------------------------- */
 
   showSettings(open) {
+    if (open && this.controlsOpen) this.showControls(false);
     this.settingsOpen = !!open;
     this.el.panel.classList.toggle('is-open', this.settingsOpen);
     this.el.panelScrim.classList.toggle('is-open', this.settingsOpen);
@@ -480,6 +589,28 @@ export class UI {
       }, 120);
     } else {
       try { this.el.settingsBtn.focus({ preventScroll: true }); } catch { /* ignore */ }
+    }
+  }
+
+  showControls(open) {
+    if (open && this.settingsOpen) this.showSettings(false);
+    this.controlsOpen = !!open;
+    if (this.el.controls) this.el.controls.classList.toggle('is-open', this.controlsOpen);
+    if (this.el.controlsScrim) this.el.controlsScrim.classList.toggle('is-open', this.controlsOpen);
+    if (this.el.controls) this.el.controls.setAttribute('aria-hidden', this.controlsOpen ? 'false' : 'true');
+    if (this.el.controlsBtn) {
+      this.el.controlsBtn.classList.toggle('is-active', this.controlsOpen);
+      this.el.controlsBtn.setAttribute('aria-expanded', this.controlsOpen ? 'true' : 'false');
+    }
+    if (this.controlsOpen) {
+      this._setIdle(false);
+      setTimeout(() => {
+        if (this.el.controlsClose) {
+          try { this.el.controlsClose.focus({ preventScroll: true }); } catch { /* ignore */ }
+        }
+      }, 120);
+    } else if (this.el.controlsBtn) {
+      try { this.el.controlsBtn.focus({ preventScroll: true }); } catch { /* ignore */ }
     }
   }
 
