@@ -22,6 +22,8 @@ import { QUALITY, QUALITY_ORDER, pickInitialQuality } from './quality.js';
 import { Input } from './input.js';
 import { AudioEngine } from './audio.js';
 import { UI, SETTINGS_DEFAULTS, SETTINGS_LIMITS } from './ui.js';
+import { WindField } from './windfield.js';
+import { createSouls } from './souls.js';
 import { clamp } from './noise.js';
 
 const STORAGE = {
@@ -111,6 +113,8 @@ export class Game {
     this._wakeAccum = 0;
     this._singCount = 0;
     this._maidenFlight = true;
+    this._landingImpact = 0;
+    this._landingTick = false;
 
     /* -------------------------------------------------------------- */
     /* Stored state + URL overrides                                   */
@@ -224,6 +228,8 @@ export class Game {
     });
 
     this.player = new Player();
+    this.windField = new WindField(this.terrain, this.terrain.seed);
+    this.player.wind = this.windField;
     this.player.setLights(0);
     if (restoredJourney) {
       const lights = Math.max(0, Math.min(200, Number(restoredJourney.lights) || 0));
@@ -294,6 +300,16 @@ export class Game {
     this.audio.setWind(this.settings.wind);
     this.audio.setMusicVolume(this.settings.music);
     this.audio.setMood(this.moodKey);
+
+    this.souls = createSouls(this.scene, this.terrain, shared, {
+      seed: this.terrain.seed,
+      getPlayer: () => this.player,
+      windField: this.windField,
+      bursts: this.bursts,
+      audio: this.audio
+    });
+    this.souls.onConnect = (soul) => this._onSoulConnect(soul);
+    this.souls.onAllConnected = (info) => this._onSoulsConnected(info);
 
     this.input = new Input({
       canvas,
@@ -673,6 +689,8 @@ export class Game {
         this.ui.toast('You are flying', tip, 3600);
       }
     } else if (event === 'land') {
+      this._landingImpact = clamp(p.lastLanding ?? 0.45, 0, 1);
+      this._landingTick = true;
       const strength = clamp(p.lastLanding ?? 0.45, 0.18, 1);
       this.audio.land(strength);
       const speed = Math.hypot(p.vx, p.vz);
@@ -682,6 +700,12 @@ export class Game {
       this._journeyDirty = true;
     } else if (event === 'exhausted') {
       this.ui.toast('Your wings are spent', 'Glide free, or gather a light mote to rise again', 3200);
+    } else if (event === 'dive') {
+      this.audio.whoosh();
+    } else if (event === 'soar') {
+      this.audio.whoosh();
+    } else if (event === 'stall') {
+      this.ui.toast('You stall', 'Nose down and dive to regain speed', 2200);
     }
   }
 
@@ -750,6 +774,36 @@ export class Game {
       this._journeyDirty = true;
       this._hudTimer = 1;
     }
+  }
+
+  _onSoulConnect(soul) {
+    this.player.addEnergy(PLAYER.moteEnergy);
+    this.bursts.spawn(soul.x, soul.y, soul.z, 20, 3.6);
+    this.audio.chime(this.souls.connected, false);
+    this.ui.pulseEnergy();
+    this.ui.toast(`A soul joins you · ${this.souls.connected}`, 'The wind opens a little wider', 2600);
+    if (soul.windRiver) {
+      this.windField.activateRiver(
+        soul.windRiver.cx, soul.windRiver.cz, soul.windRiver.radius,
+        soul.windRiver.dirX, soul.windRiver.dirZ, soul.windRiver.strength,
+        soul.windRiver.lifetime, soul.windRiver.updraft
+      );
+    }
+    this._journeyDirty = true;
+    this._hudTimer = 1;
+  }
+
+  _onSoulsConnected(info) {
+    this.audio.chime(info.connected + 5, true);
+    this.ui.toast('The field remembers', 'A river of wind carries you onward', 4200);
+    if (info.windRiver) {
+      this.windField.activateRiver(
+        info.windRiver.cx, info.windRiver.cz, info.windRiver.radius,
+        info.windRiver.dirX, info.windRiver.dirZ, info.windRiver.strength,
+        info.windRiver.lifetime, info.windRiver.updraft
+      );
+    }
+    this.bursts.spawn(this.player.x, this.player.y + 1, this.player.z, 30, 4.2);
   }
 
   _rebaseIfNeeded() {
@@ -845,6 +899,16 @@ export class Game {
     p.update(dt, ctrl, this.rig.yaw, this.terrain, this._sunDirArray, this.time);
     for (const event of p.events) this._handlePlayerEvent(event);
 
+    this.world.grassMaterials.common.updatePlayer({
+      x: p.x, z: p.z, vx: p.vx, vz: p.vz,
+      grounded: p.grounded, flying: p.flying,
+      altitude: p.altitude,
+      impact: this._landingTick ? this._landingImpact : 0,
+      time: this.time
+    });
+    this._landingTick = false;
+    if (this.windField) this.windField.update(dt);
+
     if (p.grounded) {
       this.lastGrounded.x = p.x;
       this.lastGrounded.z = p.z;
@@ -861,6 +925,7 @@ export class Game {
     this.world.update(p.x, p.z, Math.min(8, 3.5 + p.speed * 0.22));
     this._sceneTick(dt);
     this._collectMotes();
+    this.souls.discover(p);
     this._updateLights();
 
     this.audio.update({ wind: this._rawMoodWind, speed: p.speed, flying: p.flying, time: this.time, rain: this.moodNow.rain || 0 });
@@ -891,6 +956,7 @@ export class Game {
     const halfFov = THREE.MathUtils.degToRad(this.camera.fov * 0.5);
     const pointScale = this.post.height / (2 * Math.tan(halfFov));
     this.motes.update(p.x, p.z, this.time, pointScale * 0.52);
+    this.souls.update(p, dt, pointScale * 0.52);
 
     const groundY = this.terrain.heightAt(p.x, p.z);
     this.avatar.update({
@@ -902,6 +968,10 @@ export class Game {
       speed: p.speed,
       walkPhase: p.walkPhase,
       bank: p.bank,
+      groundSpeed: p.groundSpeed,
+      energy: p.energy,
+      updraft: p.updraft,
+      lastLanding: p.lastLanding,
       time: this.time,
       origin,
       groundY
@@ -1118,6 +1188,7 @@ export class Game {
       lastGrounded: { ...this.lastGrounded },
       motes: this.motes.motes.length,
       bursts: this.bursts.particles.length,
+      souls: this.souls ? { count: this.souls.count, connected: this.souls.connected, total: this.souls.total } : null,
       errors: this.errors.slice(),
       hint: this.ui ? this.ui.el.hint.textContent : '',
       veilVisible: this.ui ? !this.ui.el.veil.hidden : true,

@@ -1,13 +1,27 @@
 import * as THREE from 'three';
-import { FOG_GLSL } from './glsl.js';
-import { clamp, mix, smoothstep } from './noise.js';
+import { clamp, smoothstep } from './noise.js';
+import { CharacterStateMachine, damp } from './character.js';
+import { createClothCape, createClothHem } from './cloth.js';
 
 /*
- * The traveller: a small cloaked figure with a procedural cloth cape.
- * Built entirely from primitives plus one CPU-animated ribbon, so there are
- * no model downloads and the silhouette reads from a distance.
+ * The traveller: a refined hooded figure with an articulated skeleton and a
+ * real animation state machine.
+ *
+ * Skeleton (in body-local space, feet at y = 0, forward = +Z):
+ *   body
+ *     hips                 (y ~ 0.92)  -> legs, chest, robe
+ *       chest              (upper body, counter-rotates) -> arms, head, scarf, ember
+ *       legL / legR        (hip -> knee -> ankle -> boot)
+ *       robe               (skirt, sways)
+ *     hem                  (cloth-simulated robe hem, around the legs)
+ *     cape                 (cloth-simulated cape, pinned to the shoulders)
+ *
+ * The body group is positioned at (x - origin.x, y, z - origin.z) and yawed by
+ * the group. All limb angles are blended from the CharacterStateMachine
+ * weights, which are already cross-faded, so nothing ever snaps.
  */
 
+const TWO_PI = Math.PI * 2;
 const lin = (r, g, b) => new THREE.Color().setRGB(r, g, b);
 
 function makeGlowTexture() {
@@ -39,123 +53,6 @@ function makeShadowTexture() {
   return new THREE.CanvasTexture(canvas);
 }
 
-const CAPE_COLS = 7;
-const CAPE_ROWS = 10;
-
-function buildCape(shared) {
-  const count = CAPE_COLS * CAPE_ROWS;
-  const positions = new Float32Array(count * 3);
-  const normals = new Float32Array(count * 3);
-  const colors = new Float32Array(count * 3);
-  const ts = new Float32Array(count);
-  const indices = [];
-
-  const c0 = [0.10, 0.075, 0.26];
-  const c1 = [0.44, 0.13, 0.27];
-  const c2 = [0.94, 0.56, 0.24];
-  for (let r = 0; r < CAPE_ROWS; r++) {
-    const t = r / (CAPE_ROWS - 1);
-    for (let c = 0; c < CAPE_COLS; c++) {
-      const u = c / (CAPE_COLS - 1);
-      const i = r * CAPE_COLS + c;
-      ts[i] = t;
-      let col;
-      if (t < 0.45) {
-        const k = t / 0.45;
-        col = [mix(c0[0], c1[0], k), mix(c0[1], c1[1], k), mix(c0[2], c1[2], k)];
-      } else {
-        const k = (t - 0.45) / 0.55;
-        col = [mix(c1[0], c2[0], k), mix(c1[1], c2[1], k), mix(c1[2], c2[2], k)];
-      }
-      // Slightly brighter down the centre folds.
-      const fold = 0.86 + 0.22 * Math.sin(u * Math.PI * 3.0) * 0.5 + 0.14;
-      colors[i * 3] = col[0] * fold;
-      colors[i * 3 + 1] = col[1] * fold;
-      colors[i * 3 + 2] = col[2] * fold;
-    }
-  }
-  for (let r = 0; r < CAPE_ROWS - 1; r++) {
-    for (let c = 0; c < CAPE_COLS - 1; c++) {
-      const a = r * CAPE_COLS + c;
-      const b = a + 1;
-      const d = a + CAPE_COLS;
-      const e = d + 1;
-      indices.push(a, d, b, b, d, e);
-    }
-  }
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
-  geometry.setAttribute('aCapeColor', new THREE.BufferAttribute(colors, 3));
-  geometry.setIndex(indices);
-
-  const material = new THREE.ShaderMaterial({
-    uniforms: {
-      uSunDir: shared.uSunDir,
-      uSunColor: shared.uSunColor,
-      uSunIntensity: shared.uSunIntensity,
-      uAmbient: shared.uAmbient,
-      uAmbientColor: shared.uAmbientColor,
-      uFogColor: shared.uFogColor,
-      uFogDensity: shared.uFogDensity
-    },
-    vertexShader: /* glsl */ `
-      precision highp float;
-      attribute vec3 aCapeColor;
-      varying vec3 vNormal;
-      varying vec3 vColor;
-      varying vec3 vView;
-      varying float vFog;
-      varying float vT;
-      ${FOG_GLSL}
-      void main() {
-        vec4 world = modelMatrix * vec4(position, 1.0);
-        vNormal = normalize(mat3(modelMatrix) * normal);
-        vColor = aCapeColor;
-        vView = cameraPosition - world.xyz;
-        vT = uv.x;
-        vFog = skyfieldFog(length(vView));
-        gl_Position = projectionMatrix * viewMatrix * world;
-      }
-    `,
-    fragmentShader: /* glsl */ `
-      precision highp float;
-      uniform float uSunIntensity, uAmbient;
-      uniform vec3 uSunDir, uSunColor, uAmbientColor, uFogColor;
-      varying vec3 vNormal;
-      varying vec3 vColor;
-      varying vec3 vView;
-      varying float vFog;
-      varying float vT;
-      void main() {
-        vec3 n = normalize(vNormal);
-        if (!gl_FrontFacing) n = -n;
-        vec3 viewDir = normalize(vView);
-        float diff = max(dot(n, uSunDir), 0.0);
-        float translucency = pow(max(dot(-viewDir, uSunDir), 0.0), 2.2);
-        vec3 ambient = uAmbientColor * (uAmbient * 0.72);
-        vec3 sun = uSunColor * uSunIntensity * (diff * 0.36 + translucency * 0.30 + 0.07);
-        vec3 col = vColor * (ambient + sun);
-        float rim = pow(1.0 - abs(dot(n, viewDir)), 2.5);
-        col += uSunColor * rim * 0.16 * uSunIntensity * vColor;
-        col += vColor * vT * vT * 0.18 * (0.4 + 0.6 * uAmbient);
-        col = mix(col, uFogColor, vFog);
-        gl_FragColor = vec4(col, 1.0);
-      }
-    `,
-    side: THREE.DoubleSide,
-    fog: false
-  });
-  // uv.x carries the row parameter for the tip glow.
-  const uv = new Float32Array(count * 2);
-  for (let i = 0; i < count; i++) uv[i * 2] = ts[i];
-  geometry.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-
-  const mesh = new THREE.Mesh(geometry, material);
-  mesh.frustumCulled = false;
-  return { mesh, geometry, positions, normals };
-}
-
 export function createAvatar(scene, shared) {
   const group = new THREE.Group();
   group.name = 'traveller';
@@ -164,6 +61,10 @@ export function createAvatar(scene, shared) {
   const body = new THREE.Group();
   group.add(body);
 
+  /* --------------------------------------------------------------- */
+  /* Materials                                                        */
+  /* --------------------------------------------------------------- */
+
   const robeMat = new THREE.MeshLambertMaterial({ color: lin(0.72, 0.62, 0.48), side: THREE.DoubleSide });
   const tunicMat = new THREE.MeshLambertMaterial({ color: lin(0.10, 0.21, 0.30), side: THREE.DoubleSide });
   const hoodMat = new THREE.MeshLambertMaterial({ color: lin(0.12, 0.16, 0.36), side: THREE.DoubleSide });
@@ -171,69 +72,114 @@ export function createAvatar(scene, shared) {
   const scarfMat = new THREE.MeshLambertMaterial({ color: lin(0.74, 0.22, 0.30) });
   const bootMat = new THREE.MeshLambertMaterial({ color: lin(0.10, 0.075, 0.06) });
   const goldMat = new THREE.MeshLambertMaterial({ color: lin(0.95, 0.68, 0.28), emissive: lin(0.16, 0.08, 0.01) });
+  const beltMat = new THREE.MeshLambertMaterial({ color: lin(0.22, 0.14, 0.09) });
 
-  const underRobe = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.36, 0.98, 12, 2, true), robeMat);
-  underRobe.position.y = 0.74;
-  body.add(underRobe);
+  /* --------------------------------------------------------------- */
+  /* Skeleton                                                         */
+  /* --------------------------------------------------------------- */
 
-  const tunic = new THREE.Mesh(new THREE.CylinderGeometry(0.155, 0.27, 0.62, 12, 1, true), tunicMat);
-  tunic.position.y = 0.99;
-  body.add(tunic);
+  const HIPS_Y = 0.92;
 
-  const belt = new THREE.Mesh(new THREE.TorusGeometry(0.205, 0.022, 6, 16), goldMat);
+  const hips = new THREE.Group();
+  hips.position.y = HIPS_Y;
+  body.add(hips);
+
+  const chest = new THREE.Group();
+  hips.add(chest);
+
+  // Torso / tunic (upper body).
+  const tunic = new THREE.Mesh(new THREE.CylinderGeometry(0.145, 0.20, 0.46, 12, 1, true), tunicMat);
+  tunic.position.y = 0.21;
+  chest.add(tunic);
+
+  // Robe skirt (sits on the hips, sways).
+  const robe = new THREE.Mesh(new THREE.CylinderGeometry(0.20, 0.33, 0.50, 14, 1, true), robeMat);
+  robe.position.y = -0.22;
+  hips.add(robe);
+
+  // Belt with a gold buckle.
+  const belt = new THREE.Mesh(new THREE.TorusGeometry(0.205, 0.02, 6, 18), beltMat);
   belt.rotation.x = Math.PI / 2;
-  belt.position.y = 0.9;
-  body.add(belt);
+  belt.position.y = 0.03;
+  hips.add(belt);
+  const buckle = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.03), goldMat);
+  buckle.position.set(0, 0.04, 0.205);
+  hips.add(buckle);
 
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.155, 14, 12), skinMat);
-  head.position.y = 1.5;
-  body.add(head);
-
-  const hood = new THREE.Mesh(new THREE.SphereGeometry(0.188, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.66), hoodMat);
-  hood.position.set(0, 1.52, -0.018);
-  hood.rotation.x = -0.32;
-  body.add(hood);
-
-  const hoodBack = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.34, 10, 1, true), hoodMat);
-  hoodBack.position.set(0, 1.42, -0.13);
+  // Head + hood (counter-rotates to stay level).
+  const headGroup = new THREE.Group();
+  headGroup.position.y = 0.54;
+  chest.add(headGroup);
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.115, 14, 12), skinMat);
+  head.position.y = 0.07;
+  headGroup.add(head);
+  const hood = new THREE.Mesh(new THREE.SphereGeometry(0.155, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.66), hoodMat);
+  hood.position.set(0, 0.085, -0.01);
+  hood.rotation.x = -0.28;
+  headGroup.add(hood);
+  const hoodBack = new THREE.Mesh(new THREE.ConeGeometry(0.13, 0.32, 10, 1, true), hoodMat);
+  hoodBack.position.set(0, 0.04, -0.11);
   hoodBack.rotation.x = -0.5;
-  body.add(hoodBack);
+  headGroup.add(hoodBack);
 
-  const scarf = new THREE.Mesh(new THREE.TorusGeometry(0.155, 0.048, 8, 18), scarfMat);
+  // Scarf collar.
+  const scarf = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.05, 8, 18), scarfMat);
   scarf.rotation.x = Math.PI / 2;
-  scarf.position.y = 1.34;
-  body.add(scarf);
+  scarf.position.y = 0.49;
+  chest.add(scarf);
 
-  const armPivots = [];
+  // Arms: shoulder -> upper -> elbow -> forearm -> hand.
+  const arms = [];
   for (const side of [-1, 1]) {
-    const pivot = new THREE.Group();
-    pivot.position.set(side * 0.19, 1.28, 0.0);
-    const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.066, 0.5, 8, 1, true), tunicMat);
-    sleeve.position.y = -0.25;
-    pivot.add(sleeve);
+    const shoulder = new THREE.Group();
+    shoulder.position.set(side * 0.21, 0.42, 0);
+    const upper = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.05, 0.30, 8), tunicMat);
+    upper.position.y = -0.15;
+    shoulder.add(upper);
+    const elbow = new THREE.Group();
+    elbow.position.y = -0.30;
+    shoulder.add(elbow);
+    const fore = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.038, 0.26, 8), tunicMat);
+    fore.position.y = -0.13;
+    elbow.add(fore);
     const hand = new THREE.Mesh(new THREE.SphereGeometry(0.05, 8, 6), skinMat);
-    hand.position.y = -0.53;
-    pivot.add(hand);
-    pivot.rotation.z = -side * 0.2;
-    body.add(pivot);
-    armPivots.push({ pivot, side });
+    hand.position.y = -0.30;
+    elbow.add(hand);
+    chest.add(shoulder);
+    arms.push({ shoulder, elbow, side });
   }
 
-  const legPivots = [];
+  // Legs: hip -> thigh -> knee -> shin -> ankle -> boot.
+  const legs = [];
   for (const side of [-1, 1]) {
-    const pivot = new THREE.Group();
-    pivot.position.set(side * 0.105, 0.3, 0);
-    const boot = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.064, 0.3, 7), bootMat);
-    boot.position.y = -0.14;
-    pivot.add(boot);
-    body.add(pivot);
-    legPivots.push({ pivot, side });
+    const hip = new THREE.Group();
+    hip.position.set(side * 0.11, 0, 0);
+    const thigh = new THREE.Mesh(new THREE.CylinderGeometry(0.062, 0.05, 0.42, 8), robeMat);
+    thigh.position.y = -0.21;
+    hip.add(thigh);
+    const knee = new THREE.Group();
+    knee.position.y = -0.42;
+    hip.add(knee);
+    const shin = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.046, 0.36, 8), robeMat);
+    shin.position.y = -0.18;
+    knee.add(shin);
+    const ankle = new THREE.Group();
+    ankle.position.y = -0.36;
+    knee.add(ankle);
+    const boot = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.055, 0.16, 7), bootMat);
+    boot.position.y = -0.06;
+    ankle.add(boot);
+    const toe = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.05, 0.14), bootMat);
+    toe.position.set(0, -0.13, 0.06);
+    ankle.add(toe);
+    hips.add(hip);
+    legs.push({ hip, knee, ankle, side });
   }
 
-  // Tiny star lantern on the back.
-  const ember = new THREE.Mesh(new THREE.OctahedronGeometry(0.055, 0), new THREE.MeshBasicMaterial({ color: lin(2.4, 1.55, 0.62) }));
-  ember.position.set(0, 1.22, -0.25);
-  body.add(ember);
+  // Back lantern (the warm ember).
+  const ember = new THREE.Mesh(new THREE.OctahedronGeometry(0.05, 0), new THREE.MeshBasicMaterial({ color: lin(2.4, 1.55, 0.62) }));
+  ember.position.set(0, 0.28, -0.24);
+  chest.add(ember);
 
   const glow = new THREE.Sprite(new THREE.SpriteMaterial({
     map: makeGlowTexture(),
@@ -243,14 +189,23 @@ export function createAvatar(scene, shared) {
     blending: THREE.AdditiveBlending,
     fog: false
   }));
-  glow.scale.set(0.72, 0.72, 1);
-  glow.position.set(0, 1.22, -0.27);
-  body.add(glow);
+  glow.scale.set(0.66, 0.66, 1);
+  glow.position.set(0, 0.28, -0.26);
+  chest.add(glow);
 
-  const cape = buildCape(shared);
+  /* --------------------------------------------------------------- */
+  /* Cloth (cape + robe hem)                                          */
+  /* --------------------------------------------------------------- */
+
+  const cape = createClothCape(shared);
   body.add(cape.mesh);
+  const hem = createClothHem(shared);
+  body.add(hem.mesh);
 
-  /* Soft contact shadow on the terrain, kept outside the flying group. */
+  /* --------------------------------------------------------------- */
+  /* Soft contact shadow                                              */
+  /* --------------------------------------------------------------- */
+
   const shadow = new THREE.Mesh(
     new THREE.PlaneGeometry(1.9, 1.9),
     new THREE.MeshBasicMaterial({
@@ -266,151 +221,197 @@ export function createAvatar(scene, shared) {
   shadow.renderOrder = 4;
   scene.add(shadow);
 
-  const restT = new Float32Array(CAPE_COLS * CAPE_ROWS);
-  const restU = new Float32Array(CAPE_COLS * CAPE_ROWS);
-  for (let r = 0; r < CAPE_ROWS; r++) {
-    const t = r / (CAPE_ROWS - 1);
-    for (let c = 0; c < CAPE_COLS; c++) {
-      const u = c / (CAPE_COLS - 1);
-      const i = r * CAPE_COLS + c;
-      restT[i] = t;
-      restU[i] = u;
-    }
-  }
+  /* --------------------------------------------------------------- */
+  /* Animation state                                                  */
+  /* --------------------------------------------------------------- */
 
-  const anim = {
-    fly: 0,
-    speed: 0,
-    bank: 0,
-    armSpread: 0,
-    capePhase: 0
-  };
+  const sm = new CharacterStateMachine();
 
-  function updateCape(time, state) {
-    const positions = cape.positions;
-    const normals = cape.normals;
-    const speed = state.speed || 0;
-    const fly = anim.fly;
-    const speedNorm = clamp(speed / 17, 0, 1.25);
-    const vertical = clamp((state.vy || 0) / 9, -1.2, 1.2);
-    // Flare grows with flight and speed. Diving lifts the hem.
-    const flare = fly * clamp(0.28 + speedNorm * 0.82 + Math.max(0, -vertical) * 0.25, 0, 1.35);
-    const lift = fly * clamp(-vertical * 0.36, -0.2, 0.6);
-    const walk = (1 - fly) * Math.min(1, speed / 4.5);
-
-    for (let r = 0; r < CAPE_ROWS; r++) {
-      const t = restT[r * CAPE_COLS];
-      for (let c = 0; c < CAPE_COLS; c++) {
-        const i = r * CAPE_COLS + c;
-        const u = restU[i];
-        const width = 0.62 * (0.80 + 0.46 * t + 0.14 * flare + 0.52 * flare * t);
-        let x = (u - 0.5) * width;
-        let y = 1.36 - t * 1.04 + flare * t * t * 0.58 + lift * t * t * 0.42;
-        let z = -0.10 - t * (0.10 + flare * 1.42) - t * walk * 0.16;
-
-        const wave = Math.sin(t * 5.4 - time * 5.0 + u * 2.6 + anim.capePhase)
-          + 0.55 * Math.sin(time * 2.3 + u * 4.4 + t * 2.0 + anim.capePhase * 0.6);
-        const amp = 0.035 + t * (0.055 + 0.06 * fly + 0.05 * speedNorm);
-        z += wave * amp;
-        x += Math.sin(t * 4.2 + time * 3.1 + u * 3.7) * 0.05 * t * (0.35 + flare + walk * 0.5);
-        y += Math.cos(t * 4.8 - time * 4.2 + u * 2.2) * 0.025 * t * (0.4 + flare);
-        // curl the hem when idle so it looks like cloth, not a board
-        y += t * t * 0.03;
-
-        positions[i * 3] = x;
-        positions[i * 3 + 1] = y;
-        positions[i * 3 + 2] = z;
-      }
-    }
-
-    for (let r = 0; r < CAPE_ROWS; r++) {
-      for (let c = 0; c < CAPE_COLS; c++) {
-        const i = r * CAPE_COLS + c;
-        const left = r * CAPE_COLS + Math.max(0, c - 1);
-        const right = r * CAPE_COLS + Math.min(CAPE_COLS - 1, c + 1);
-        const up = Math.max(0, r - 1) * CAPE_COLS + c;
-        const down = Math.min(CAPE_ROWS - 1, r + 1) * CAPE_COLS + c;
-        const ux = positions[right * 3] - positions[left * 3];
-        const uy = positions[right * 3 + 1] - positions[left * 3 + 1];
-        const uz = positions[right * 3 + 2] - positions[left * 3 + 2];
-        const vx = positions[down * 3] - positions[up * 3];
-        const vy = positions[down * 3 + 1] - positions[up * 3 + 1];
-        const vz = positions[down * 3 + 2] - positions[up * 3 + 2];
-        let nx = uy * vz - uz * vy;
-        let ny = uz * vx - ux * vz;
-        let nz = ux * vy - uy * vx;
-        const len = Math.hypot(nx, ny, nz) || 1;
-        normals[i * 3] = nx / len;
-        normals[i * 3 + 1] = ny / len;
-        normals[i * 3 + 2] = nz / len;
-      }
-    }
-    cape.geometry.attributes.position.needsUpdate = true;
-    cape.geometry.attributes.normal.needsUpdate = true;
-  }
-
-  let smoothTilt = 0;
+  // Continuous, frame-rate independent smoothing.
+  let smoothLean = 0;
   let smoothBank = 0;
   let smoothBob = 0;
+  let prevVel = new THREE.Vector3();
+  const velocity = new THREE.Vector3();
+  const acceleration = new THREE.Vector3();
+  const bodyQ = new THREE.Quaternion();
+  const ambientWind = new THREE.Vector3();
+  let hasPrevVel = false;
 
-  /*
-   * state: x,y,z (absolute), vx,vy,vz, yaw, flying (bool), grounded (bool),
-   * speed, walkPhase, time, origin {x,z}, groundY, terrainY.
-   */
+  /* --------------------------------------------------------------- */
+  /* Update                                                           */
+  /* --------------------------------------------------------------- */
+
   function update(state, dt) {
-    const time = state.time;
-    const flyTarget = state.flying ? 1 : 0;
-    anim.fly += (flyTarget - anim.fly) * (1 - Math.exp(-4.5 * dt));
-    const speed = Math.hypot(state.vx, state.vz);
-    const speedNorm = clamp(speed / 8, 0, 1.4);
+    dt = clamp(dt, 0, 0.05);
+    const time = state.time ?? 0;
+    const ox = state.origin?.x ?? 0;
+    const oz = state.origin?.z ?? 0;
 
-    group.position.set(state.x - state.origin.x, state.y, state.z - state.origin.z);
-    group.rotation.y = state.yaw;
+    const x = state.x ?? 0;
+    const y = state.y ?? 0;
+    const z = state.z ?? 0;
+    const vx = state.vx ?? 0;
+    const vy = state.vy ?? 0;
+    const vz = state.vz ?? 0;
+    const yaw = state.yaw ?? 0;
+    const flying = !!state.flying;
+    const grounded = !!state.grounded;
+    const speed = state.speed ?? Math.hypot(vx, vy, vz);
+    const groundSpeed = state.groundSpeed ?? (grounded ? Math.hypot(vx, vz) : 0);
+    const walkPhase = state.walkPhase ?? 0;
+    const bankIn = state.bank ?? 0;
+    const energy = state.energy ?? 100;
+    const updraft = state.updraft ?? 0;
 
-    // Lean into flight and turns.
-    const targetTilt = state.flying
-      ? clamp(speed * 0.022 + (state.vy < 0 ? -state.vy * 0.035 : 0.05), 0, 0.62) - clamp(state.vy * 0.018, 0, 0.22)
-      : clamp(speedNorm * 0.07, 0, 0.1);
-    smoothTilt += (targetTilt - smoothTilt) * (1 - Math.exp(-5.5 * dt));
-    const targetBank = clamp((state.bank || 0), -0.45, 0.45);
-    smoothBank += (targetBank - smoothBank) * (1 - Math.exp(-5 * dt));
-    body.rotation.x = smoothTilt;
+    group.position.set(x - ox, y, z - oz);
+    group.rotation.y = yaw;
+
+    // Advance the state machine (its weights are already cross-faded).
+    sm.update({ grounded, flying, speed, groundSpeed, vy, energy, updraft, lastLanding: state.lastLanding }, dt);
+    const w = sm.weights;
+    const land = sm.land;
+    const impact = sm.impact;
+
+    const wGround = w.idle + w.walk + w.run;
+    const airborne = 1 - wGround;
+    const walkAmt = w.walk + w.run;
+    const speedNorm = clamp(speed / 12, 0, 1.25);
+
+    /* --- Body lean (weighted across states) ---------------------- */
+    const targetLean =
+      w.idle * 0.0 +
+      w.walk * 0.07 +
+      w.run * 0.22 +
+      w.jump * (-0.18) +
+      w.fall * 0.12 +
+      w.glide * clamp(speedNorm * 0.30 + 0.06, 0, 0.55) +
+      w.climb * (-0.30) +
+      w.dive * 0.95 +
+      w.stall * 0.16;
+
+    smoothLean = damp(smoothLean, targetLean, 6.0, dt);
+    smoothBank = damp(smoothBank, clamp(bankIn, -0.5, 0.5), 5.0, dt);
+    body.rotation.x = smoothLean;
     body.rotation.z = smoothBank;
 
-    // Walk bob and limb swing.
-    const walk = (1 - anim.fly) * speedNorm;
-    const bobTarget = state.grounded ? Math.abs(Math.sin(state.walkPhase)) * 0.055 * walk : 0;
-    smoothBob += (bobTarget - smoothBob) * (1 - Math.exp(-14 * dt));
-    body.position.y = smoothBob + Math.sin(time * 1.6) * 0.012;
+    /* --- Bob / breathing / landing squash ------------------------- */
+    const step = Math.abs(Math.sin(walkPhase));
+    const bobTarget = grounded ? step * (0.05 * w.walk + 0.075 * w.run) : 0;
+    smoothBob = damp(smoothBob, bobTarget, 12.0, dt);
+    const breathe = Math.sin(time * 1.7) * 0.012 * w.idle;
+    const squash = -land * 0.12 - impact * 0.03;
+    body.position.y = smoothBob + breathe + squash;
 
-    for (const { pivot, side } of legPivots) {
-      const swing = Math.sin(state.walkPhase + (side > 0 ? Math.PI : 0)) * 0.62 * walk;
-      const tuck = anim.fly * (0.25 + side * 0.08);
-      pivot.rotation.x = swing * (1 - anim.fly) + tuck;
-    }
-    for (const { pivot, side } of armPivots) {
-      const swing = Math.sin(state.walkPhase + (side > 0 ? 0 : Math.PI)) * 0.42 * walk;
-      const spread = 0.2 + anim.fly * 1.02 + clamp(speedNorm, 0, 1) * 0.08 * anim.fly;
-      pivot.rotation.z = -side * spread;
-      pivot.rotation.x = swing * (1 - anim.fly) - anim.fly * 0.25 + Math.sin(time * 2.1 + side) * 0.03;
+    /* --- Hip sway + chest counter-rotation ------------------------ */
+    const swayX = Math.sin(walkPhase) * 0.035 * walkAmt + Math.sin(walkPhase * 0.5) * 0.012 * walkAmt;
+    hips.position.x = swayX + w.glide * 0.02;
+    hips.rotation.z = Math.sin(walkPhase) * 0.05 * walkAmt + smoothBank * 0.15;
+    chest.rotation.y = damp(chest.rotation.y, -Math.sin(walkPhase) * 0.10 * walkAmt + bankIn * 0.2, 6.0, dt);
+    chest.rotation.x = damp(chest.rotation.x, w.run * 0.10 - smoothLean * 0.35, 6.0, dt);
+
+    /* --- Head stays level, counter to body lean -------------------- */
+    headGroup.rotation.x = damp(headGroup.rotation.x, -smoothLean * 0.55 + w.run * 0.04, 6.0, dt);
+    headGroup.rotation.z = damp(headGroup.rotation.z, -smoothBank * 0.5, 6.0, dt);
+    headGroup.rotation.y = damp(headGroup.rotation.y, Math.sin(walkPhase) * 0.06 * walkAmt, 5.0, dt);
+
+    /* --- Legs ------------------------------------------------------ */
+    for (const { hip, knee, ankle, side } of legs) {
+      const ph = ((walkPhase / TWO_PI) + (side > 0 ? 0 : 0.5)) % 1;
+      const lift = Math.sin(Math.PI * (ph < 0.5 ? ph * 2 : 0));
+      const hipPitch = Math.sin(TWO_PI * ph) * 0.5 + Math.sin(4 * Math.PI * ph) * 0.12;
+      const kneeBend = 0.10 + lift * 0.8;
+      const anklePitch = lift * 0.25;
+
+      const airLegX =
+        w.glide * 0.35 + w.dive * 0.6 + w.climb * 0.2 +
+        w.jump * 0.4 + w.fall * 0.25 + w.stall * 0.3;
+      const airKnee =
+        w.dive * 0.6 + w.climb * 0.35 + w.glide * 0.3 +
+        w.stall * 0.3 + w.jump * 0.5 + w.fall * 0.35;
+      const legSpread = w.glide * 0.12 + w.dive * 0.05;
+
+      hip.rotation.x = -hipPitch * walkAmt * (1 - airborne) + airLegX;
+      hip.rotation.z = side * legSpread;
+      knee.rotation.x = kneeBend * walkAmt * (1 - airborne) + airKnee + w.idle * 0.04;
+      ankle.rotation.x = -anklePitch * walkAmt * (1 - airborne) - (w.glide * 0.2 + w.dive * 0.3);
+      ankle.position.y = walkAmt * lift * 0.07 * (1 - airborne);
     }
 
+    /* --- Arms ------------------------------------------------------ */
+    for (const { shoulder, elbow, side } of arms) {
+      const aph = ((walkPhase / TWO_PI) + (side > 0 ? 0.5 : 0)) % 1;
+      const armSwing = Math.sin(TWO_PI * aph) * 0.8;
+      const elbowBend = 0.35 + Math.max(0, Math.sin(TWO_PI * aph + 0.5)) * 0.35;
+
+      const airArmX =
+        w.glide * (-0.35) + w.dive * 0.6 + w.climb * (-2.6) +
+        w.jump * (-1.3) + w.fall * (-0.7) + w.stall * (-0.2);
+      const airArmZ = side * (
+        -(w.glide * (1.15 + speedNorm * 0.3) + w.stall * 0.75 + w.fall * 0.55 + w.jump * 0.4) +
+        w.climb * 0.35 + w.dive * 0.2
+      );
+      const airElbow =
+        w.dive * 0.7 + w.climb * 0.35 + w.glide * 0.3 +
+        w.stall * 0.6 + w.jump * 0.6 + w.fall * 0.5;
+
+      shoulder.rotation.x = -armSwing * walkAmt * (1 - airborne) + airArmX;
+      shoulder.rotation.z = side * (-0.06) * wGround + airArmZ;
+      elbow.rotation.x = elbowBend * walkAmt * (1 - airborne) + airElbow + w.idle * 0.12;
+    }
+
+    /* --- Ember lantern -------------------------------------------- */
     ember.rotation.y = time * 1.1;
-    ember.position.y = 1.22 + Math.sin(time * 2.2) * 0.02;
+    ember.position.y = 0.28 + Math.sin(time * 2.2) * 0.02;
     glow.position.y = ember.position.y;
     const pulse = 0.9 + 0.1 * Math.sin(time * 2.7);
-    glow.scale.set(0.72 * pulse, 0.72 * pulse, 1);
+    glow.scale.set(0.66 * pulse, 0.66 * pulse, 1);
 
-    updateCape(time, state);
+    /* --- Cloth ---------------------------------------------------- */
+    velocity.set(vx, vy, vz);
+    if (hasPrevVel && dt > 1e-4) {
+      acceleration.copy(velocity).sub(prevVel).divideScalar(dt);
+    } else {
+      acceleration.set(0, 0, 0);
+    }
+    prevVel.copy(velocity);
+    hasPrevVel = true;
 
-    // Contact shadow follows the terrain below the traveller.
-    const altitude = Math.max(0, state.y - (state.groundY ?? state.y));
+    group.updateMatrixWorld(true);
+    bodyQ.setFromRotationMatrix(body.matrixWorld);
+
+    // Modulate cloth response by state.
+    const clothLift = flying
+      ? (w.glide * speedNorm * 4.0 + w.fall * 1.5 + w.dive * 1.0)
+      : (w.jump * 1.5 + w.fall * 1.5);
+    const clothTurb = 0.25 + speedNorm * 0.5 + (flying ? 0.5 : 0) + updraft * 0.6;
+    const clothFlutter = grounded ? (w.walk * 1.5 + w.run * 2.5) : 0.5;
+    const windSpeed = shared.uWind.value;
+    ambientWind.set(Math.sin(time * 0.3) * 0.6 + windSpeed * 0.5, 0, Math.cos(time * 0.23) * 0.4);
+
+    const env = {
+      time,
+      dt,
+      bodyQuat: bodyQ,
+      velocity,
+      acceleration,
+      drag: 1.8,
+      lift: clothLift,
+      turbulence: clothTurb,
+      flutter: clothFlutter,
+      wind: ambientWind
+    };
+    cape.update(dt, env);
+    hem.update(dt, { ...env, drag: 2.5, lift: clothLift * 0.4, turbulence: clothTurb * 0.7, flutter: clothFlutter * 0.6 });
+
+    /* --- Contact shadow ------------------------------------------- */
+    const altitude = Math.max(0, y - (state.groundY ?? y));
     const shadowAlpha = 0.36 * (1 - smoothstep(0, 13, altitude));
     shadow.material.opacity = shadowAlpha;
     shadow.visible = shadowAlpha > 0.01;
     if (shadow.visible) {
       const spread = 1 + Math.min(2.2, altitude * 0.075);
-      shadow.position.set(state.x - state.origin.x, (state.groundY ?? state.y) + 0.06, state.z - state.origin.z);
+      shadow.position.set(x - ox, (state.groundY ?? y) + 0.06, z - oz);
       shadow.scale.set(spread, spread, 1);
     }
   }

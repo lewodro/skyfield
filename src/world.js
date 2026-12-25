@@ -4,6 +4,10 @@ import { createGrassMaterials, buildGrassTile, buildFlowerTile } from './grass.j
 import { FOG_GLSL, NOISE_GLSL } from './glsl.js';
 import { QUALITY } from './quality.js';
 
+/* Vegetation LOD factor per quality tier. Higher = fuller grass and less
+ * aggressive distance thinning in the shader. */
+const DETAIL = { minimal: 0.35, low: 0.5, medium: 0.72, high: 1.0 };
+
 /*
  * Streaming world: terrain chunks at three LODs plus a dense ring of grass
  * tiles. Everything is generated from the terrain seed; nothing is stored.
@@ -219,7 +223,8 @@ export class World {
     this.pendingGrass = [];
     this.terrainMaterial = createTerrainMaterial(shared);
     this.grassMaterials = createGrassMaterials(shared, interaction);
-    this.stats = { chunks: 0, grassTiles: 0, blades: 0, pending: 0 };
+    this.grassMaterials.common.uDetail.value = DETAIL[quality] ?? DETAIL.medium;
+    this.stats = { chunks: 0, grassTiles: 0, blades: 0, pending: 0, built: 0, drawCalls: 0, triangles: 0 };
     this.lastChunkKey = '';
     this.lastGrassKey = '';
   }
@@ -228,6 +233,7 @@ export class World {
     if (!QUALITY[key] || key === this.qualityKey) return false;
     this.qualityKey = key;
     this.quality = QUALITY[key];
+    this.grassMaterials.common.uDetail.value = DETAIL[key] ?? DETAIL.medium;
     this.lastChunkKey = '';
     this.lastGrassKey = '';
     return true;
@@ -242,6 +248,10 @@ export class World {
       chunk.mesh.position.z = chunk.tz * CHUNK_SIZE - z;
       chunk.mesh.updateMatrix();
     }
+    // Grass is drawn with the origin subtracted in the shader and keeps its
+    // identity world matrix, so its per-tile bounding spheres (used for
+    // frustum culling) must be recentred whenever the origin moves.
+    for (const tile of this.grassTiles.values()) this._setTileBounds(tile);
   }
 
   chunkKey(tx, tz) {
@@ -341,7 +351,7 @@ export class World {
     const bladeGeometry = buildGrassTile(this.terrain, job.tx, job.tz, job.count);
     const blades = bladeGeometry.instanceCount;
     const bladeMesh = new THREE.Mesh(bladeGeometry, this.grassMaterials.grass);
-    bladeMesh.frustumCulled = false;
+    bladeMesh.frustumCulled = true;
     bladeMesh.matrixAutoUpdate = false;
     this.scene.add(bladeMesh);
     meshes.push(bladeMesh);
@@ -352,7 +362,7 @@ export class World {
       flowers = flowerGeometry.instanceCount;
       if (flowers > 0) {
         const flowerMesh = new THREE.Mesh(flowerGeometry, this.grassMaterials.flower);
-        flowerMesh.frustumCulled = false;
+        flowerMesh.frustumCulled = true;
         flowerMesh.matrixAutoUpdate = false;
         this.scene.add(flowerMesh);
         meshes.push(flowerMesh);
@@ -360,7 +370,25 @@ export class World {
         flowerGeometry.dispose();
       }
     }
-    this.grassTiles.set(job.key, { key: job.key, tx: job.tx, tz: job.tz, count: job.count, meshes, blades, flowers });
+    const tile = { key: job.key, tx: job.tx, tz: job.tz, count: job.count, meshes, blades, flowers };
+    tile.cy = this.terrain.heightAt(job.tx * GRASS_TILE + GRASS_TILE / 2, job.tz * GRASS_TILE + GRASS_TILE / 2);
+    this.grassTiles.set(job.key, tile);
+    this._setTileBounds(tile);
+  }
+
+  /*
+   * Per-tile frustum-culling bounds. Grass meshes live at the identity matrix
+   * (the shader subtracts the origin), so the bounding sphere is centred in
+   * origin-relative space and updated whenever the origin rebases.
+   */
+  _setTileBounds(tile) {
+    const cx = tile.tx * GRASS_TILE + GRASS_TILE / 2 - this.origin.x;
+    const cz = tile.tz * GRASS_TILE + GRASS_TILE / 2 - this.origin.z;
+    for (const mesh of tile.meshes) {
+      if (!mesh.geometry.boundingSphere) mesh.geometry.boundingSphere = new THREE.Sphere();
+      mesh.geometry.boundingSphere.center.set(cx, tile.cy + 0.5, cz);
+      mesh.geometry.boundingSphere.radius = 20;
+    }
   }
 
   /*
@@ -395,10 +423,14 @@ export class World {
 
     let blades = 0;
     let flowers = 0;
+    let drawCalls = 0;
     for (const tile of this.grassTiles.values()) {
       blades += tile.blades;
       flowers += tile.flowers;
+      drawCalls += tile.meshes.length;
     }
+    // Each blade ribbon is 3 triangles, each flower quad is 2.
+    const triangles = blades * 3 + flowers * 2;
     const pending = this.pendingChunks.length + this.pendingGrass.length;
     this.stats = {
       chunks: this.chunks.size,
@@ -406,7 +438,9 @@ export class World {
       blades,
       flowers,
       pending,
-      built
+      built,
+      drawCalls,
+      triangles
     };
     return this.stats;
   }

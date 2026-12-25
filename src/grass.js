@@ -8,6 +8,12 @@ import { SPLAT_COUNT } from './interaction.js';
  *
  * All instance data is in absolute world space. The vertex shaders subtract
  * the floating origin, so rebasing the world never moves a plant on screen.
+ *
+ * The wind / gust / colour / translucency model is ported from the Fieldwork
+ * renderer (fieldwork-core.js `windSample` + `bladeColor`, and meadow.js's
+ * field shader): a travelling-wave phase with a gust envelope, a quadratic
+ * blade bend with a natural lean and arch droop, and a per-blade "shade"
+ * term that drives exposure, tip shimmer and backlit translucency.
  */
 
 const SPLAT_GLSL = /* glsl */ `
@@ -42,14 +48,85 @@ const SPLAT_GLSL = /* glsl */ `
     }
     return push;
   }
+`;
 
-  vec2 windBend(vec2 xz, float phase, float time) {
-    float wave = 0.55 + 0.45 * sin(xz.x * 0.055 + xz.y * 0.041 - time * 2.05 + sin(xz.y * 0.013) * 1.4);
-    float breeze = 0.5 + 0.5 * sin(time * 1.75 + phase + xz.x * 0.19 + xz.y * 0.13);
-    float flutter = sin(time * 4.3 + phase * 2.7 + xz.x * 0.7) * 0.16;
-    vec2 dir = uWindDir;
-    vec2 push = dir * (wave * 0.72 + breeze * 0.38) * (0.58 + 0.42 * sin(phase * 1.9));
-    push += vec2(-dir.y, dir.x) * flutter;
+/*
+ * Fieldwork's wind model. `fieldworkGust` is the travelling-wave phase plus a
+ * second harmonic (the "gust"), and `windBend` turns that into a directional
+ * bend with a per-blade steady lean and a little lateral swirl.
+ */
+const WIND_GLSL = /* glsl */ `
+  float fieldworkGust(vec2 xz, float patchiness, float phase, float gustPhase) {
+    float wp = xz.x * 1.52 + xz.y * 0.97 - uTime * (1.65 + 0.63 * uWindStrength)
+             + patchiness * 2.7 + phase * 0.31;
+    return sin(wp) + 0.42 * sin(wp * 1.85 + xz.y * 0.5 + uTime + gustPhase * 6.2831);
+  }
+
+  vec2 windBend(vec2 xz, float phase, float gustPhase, float patchiness, float a, float b) {
+    float gust = fieldworkGust(xz, patchiness, phase, gustPhase);
+    float flutter = 0.09 * sin(uTime * 5.0 + a * 15.0 + xz.x * 4.0);
+    vec2 dir = normalize(uWindDir + vec2(0.0001));
+    vec2 push = dir * (uWindStrength * (0.34 + 0.24 * gust + flutter));
+    push += dir * (b - 0.5) * 0.18;                       // steady per-blade lean
+    push += vec2(-dir.y, dir.x) * (0.04 + 0.07 * gust);   // lateral swirl
+    return push;
+  }
+`;
+
+/*
+ * Continuous player influence, combined with the splat system in the vertex
+ * shader. `uPlayerPos`/`uPlayerVel`/`uPlayerState`/`uRipple` are updated each
+ * frame by `common.updatePlayer(...)` (see below).
+ */
+const PLAYER_GLSL = /* glsl */ `
+  uniform vec2 uPlayerPos;
+  uniform vec2 uPlayerVel;
+  uniform vec4 uPlayerState;   // x: grounded, y: flying, z: impact (0..1), w: altitude
+  uniform vec4 uRipple;        // x,y: landing position, z: landing time, w: impact (0..1)
+
+  vec2 playerInfluence(vec2 xz, float time, out float energy) {
+    vec2 d = xz - uPlayerPos;
+    float dist = length(d);
+    energy = 0.0;
+    if (dist < 0.0001) return vec2(0.0);
+    vec2 nd = d / dist;
+    float grounded = uPlayerState.x;
+    float flying = uPlayerState.y;
+    float altitude = uPlayerState.w;
+    float speed = length(uPlayerVel);
+
+    vec2 push = vec2(0.0);
+
+    // 1) Feet + body compression: blades bend away from the traveller, and a
+    //    stationary player still presses the grass immediately under them.
+    float comp = grounded * (0.40 + 0.60 * clamp(speed / 6.5, 0.0, 1.0));
+    float footFall = exp(-(dist * dist) / (2.0 * 0.60 * 0.60));
+    float bodyFall = exp(-(dist * dist) / (2.0 * 1.15 * 1.15));
+    push += nd * (footFall * comp * 1.25 + bodyFall * comp * 0.35);
+    energy += (footFall + bodyFall * 0.4) * comp;
+
+    // 2) Aerodynamic wake when gliding low and fast: grass streams back.
+    float wake = flying * (1.0 - smoothstep(0.25, 3.0, altitude)) * clamp(speed / 9.0, 0.0, 1.0);
+    if (wake > 0.001) {
+      vec2 velDir = normalize(uPlayerVel + vec2(0.0001));
+      float along = max(dot(nd, -velDir), 0.0);
+      float wakeFall = exp(-(dist * dist) / (2.0 * 1.8 * 1.8));
+      push += -velDir * (0.35 + 0.65 * along) * wakeFall * wake * 1.6;
+      energy += wakeFall * wake;
+    }
+
+    // 3) Landing ripple: flatten under the feet plus a ring travelling out.
+    float age = time - uRipple.z;
+    if (uRipple.w > 0.001 && age >= 0.0 && age < 2.6) {
+      float front = 0.5 + age * 7.0;
+      float band = exp(-(dist - front) * (dist - front) / (2.0 * 0.55 * 0.55));
+      float decay = exp(-1.8 * age);
+      float amp = uRipple.w * decay;
+      float centre = exp(-(dist * dist) / (2.0 * 1.1 * 1.1)) * decay;
+      push += nd * (band * amp * 1.9 + centre * amp * 0.5);
+      energy += (band + centre) * amp;
+    }
+
     return push;
   }
 `;
@@ -57,11 +134,19 @@ const SPLAT_GLSL = /* glsl */ `
 export function createGrassMaterials(shared, interaction) {
   const splatA = { value: interaction.posTime };
   const splatB = { value: interaction.dirRadius };
+
+  // Player-interaction uniforms (see `updatePlayer` below).
+  const uPlayerPos = { value: new THREE.Vector2() };
+  const uPlayerVel = { value: new THREE.Vector2() };
+  const uPlayerState = { value: new THREE.Vector4(0, 0, 0, 0) };
+  const uRipple = { value: new THREE.Vector4(0, 0, -1000, 0) };
+
   const common = {
     uTime: shared.uTime,
     uOrigin: shared.uOrigin,
     uFieldCenter: { value: new THREE.Vector2() },
     uFieldRadius: { value: 48 },
+    uDetail: { value: 0.7 },
     uSunDir: shared.uSunDir,
     uSunColor: shared.uSunColor,
     uSunIntensity: shared.uSunIntensity,
@@ -76,28 +161,92 @@ export function createGrassMaterials(shared, interaction) {
     uStiffness: { value: interaction.params.stiffness },
     uDamping: { value: interaction.params.damping },
     uSecondary: { value: interaction.params.secondary },
-    uSoftness: { value: interaction.params.softness }
+    uSoftness: { value: interaction.params.softness },
+    uPlayerPos,
+    uPlayerVel,
+    uPlayerState,
+    uRipple
   };
+
+  let lastImpactTime = -Infinity;
+
+  /*
+   * Player-driven grass interaction — the headline feature.
+   *
+   * game.js MUST call this once per frame (after `shared.uTime.value` is set,
+   * before the render), passing the player's current state. The grass shader
+   * then bends blades away from the feet while walking/running, flattens and
+   * ripples outward on landing (scaled by `impact`), keeps the grass pressed
+   * under a stationary traveller, and streams a wake when gliding low.
+   *
+   *   common.updatePlayer({
+   *     x, z,        // world-space feet position (metres)
+   *     vx, vz,      // horizontal velocity (m/s)
+   *     grounded,    // true when standing on the ground
+   *     flying,      // true when gliding / flying
+   *     impact,      // 0..1 landing impact on the touch-down frame, else 0
+   *     altitude,    // metres above the terrain (drives the glide wake)
+   *     time         // the same game clock as shared.uTime (seconds)
+   *   });
+   *
+   * Every field is optional; omitted fields keep their previous value. `impact`
+   * is an edge value: pass `p.lastLanding` on the frame the player lands and 0
+   * on every other frame (the ripple is latched internally, so it can decay
+   * after the touch-down frame).
+   */
+  function updatePlayer(state) {
+    if (!state || typeof state !== 'object') return;
+    if (typeof state.x === 'number') uPlayerPos.value.x = state.x;
+    if (typeof state.z === 'number') uPlayerPos.value.y = state.z;
+    if (typeof state.vx === 'number') uPlayerVel.value.x = state.vx;
+    if (typeof state.vz === 'number') uPlayerVel.value.y = state.vz;
+    if (typeof state.grounded === 'boolean') uPlayerState.value.x = state.grounded ? 1 : 0;
+    if (typeof state.flying === 'boolean') uPlayerState.value.y = state.flying ? 1 : 0;
+    if (typeof state.altitude === 'number') uPlayerState.value.w = Math.max(0, state.altitude);
+    if (typeof state.impact === 'number') {
+      uPlayerState.value.z = Math.max(0, Math.min(1, state.impact));
+      const now = typeof state.time === 'number' ? state.time : common.uTime.value;
+      // Latch a new ripple only when a fresh landing arrives (debounced), so a
+      // held non-zero impact doesn't retrigger the ring every frame.
+      if (state.impact > 0.02 && now - lastImpactTime > 0.12) {
+        uRipple.value.set(
+          typeof state.x === 'number' ? state.x : uPlayerPos.value.x,
+          typeof state.z === 'number' ? state.z : uPlayerPos.value.y,
+          now,
+          Math.max(0.05, Math.min(1, state.impact))
+        );
+        lastImpactTime = now;
+      }
+    }
+  }
+  common.updatePlayer = updatePlayer;
 
   const grass = new THREE.ShaderMaterial({
     uniforms: common,
     vertexShader: /* glsl */ `
       precision highp float;
       attribute vec3 aOffset;
-      attribute vec4 aParams; // height, width, phase, yaw
+      attribute vec4 aParams;   // height, width, phase, yaw
+      attribute vec4 aParams2;  // a, b, patchiness, gustPhase
       attribute vec3 aRoot;
       attribute vec3 aTip;
       attribute float aV;
-      uniform float uTime, uWindStrength, uSunIntensity, uAmbient, uFieldRadius;
+      uniform float uTime, uWindStrength, uSunIntensity, uAmbient, uFieldRadius, uDetail;
       uniform vec2 uOrigin, uWindDir, uFieldCenter;
       uniform vec3 uSunDir, uSunColor, uAmbientColor;
       varying vec3 vColor;
       varying float vFog;
       ${SPLAT_GLSL}
+      ${WIND_GLSL}
+      ${PLAYER_GLSL}
       ${FOG_GLSL}
       void main() {
-        float fieldFade = 1.0 - smoothstep(uFieldRadius * 0.55, uFieldRadius, distance(aOffset.xz, uFieldCenter));
-        if (fieldFade < 0.02) {
+        // Distance LOD: fade the ring edge, thin far blades by a per-blade hash
+        // (aParams2.w), and skip everything past the loaded ring.
+        float ring = length(aOffset.xz - uFieldCenter);
+        float fade = 1.0 - smoothstep(uFieldRadius * 0.42, uFieldRadius * 0.92, ring);
+        float thin = smoothstep(uFieldRadius * 0.55, uFieldRadius * 0.95, ring);
+        if (fade < 0.02 || aParams2.w < thin * (0.85 - 0.5 * uDetail)) {
           vColor = vec3(0.0);
           vFog = 1.0;
           gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -105,44 +254,66 @@ export function createGrassMaterials(shared, interaction) {
         }
 
         float v = aV;
-        float height = aParams.x * (0.42 + 0.58 * fieldFade);
-        float width = aParams.y * (0.55 + 0.45 * fieldFade);
+        float height = aParams.x * (0.45 + 0.55 * fade);
+        float width  = aParams.y * (0.55 + 0.45 * fade);
         float phase = aParams.z;
         float yaw = aParams.w;
+        float a = aParams2.x;
+        float b = aParams2.y;
+        float patchiness = aParams2.z;
+        float gustPhase = aParams2.w;
 
-        float energy;
-        vec2 push = applySplats(aOffset.xz, phase, uTime, energy);
-        vec2 wind = windBend(aOffset.xz, phase, uTime) * uWindStrength;
-        vec2 bend = wind * 0.60 + push;
-        float bendLength = length(bend);
-        bend *= min(1.0, 1.42 / max(bendLength, 0.0001));
+        // Wind + splats + continuous player influence.
+        float splatEnergy, playerEnergy;
+        vec2 splat = applySplats(aOffset.xz, phase, uTime, splatEnergy);
+        vec2 player = playerInfluence(aOffset.xz, uTime, playerEnergy);
+        vec2 wind = windBend(aOffset.xz, phase, gustPhase, patchiness, a, b);
+        vec2 bend = wind * 0.72 + splat + player;
+        float bendLen = length(bend);
+        bend *= min(1.0, 1.5 / max(bendLen, 0.0001));
 
+        // Fieldwork blade shape: quadratic bend + natural lean + arch droop.
         vec3 absWorld = aOffset;
         absWorld.y -= 0.045;
-        float tip = v * v;
+        float vv = v * v;
         vec2 side = vec2(cos(yaw), sin(yaw));
-        absWorld.xz += side * position.x * width * (1.0 - 0.84 * v);
-        absWorld.xz += bend * height * tip;
-        absWorld.y += position.y * height * (1.0 - 0.24 * min(1.3, bendLength) * tip);
+        vec2 perp = vec2(-side.y, side.x);
+        absWorld.xz += side * position.x * width * (1.0 - vv);
+        absWorld.xz += bend * height * vv;
+        absWorld.xz += side * (0.10 * v * (a - 0.5)) * height;
+        absWorld.xz += perp * ((a - 0.5) * vv * 0.36) * height;
+        float droop = min(0.68, 0.19 * bendLen * bendLen * 1.3);
+        absWorld.y += position.y * height * (1.0 - droop * vv);
 
         vec3 renderWorld = absWorld - vec3(uOrigin.x, 0.0, uOrigin.y);
         vec3 viewVec = cameraPosition - renderWorld;
         float dist = length(viewVec);
         vec3 viewDir = viewVec / max(dist, 0.0001);
 
-        vec3 n = normalize(vec3(bend.x * 0.75, 1.0, bend.y * 0.75));
+        vec3 n = normalize(vec3(-bend.x * 0.75, 1.0, -bend.y * 0.75));
         float diff = max(dot(n, uSunDir), 0.0);
         float upness = clamp(n.y, 0.0, 1.0);
-        vec3 color = mix(aRoot, aTip, pow(v, 0.72));
+
+        // Fieldwork colour: root->tip blend, gust tint, per-blade shade/exposure,
+        // ambient occlusion, backlit translucency and tip shimmer.
+        float gust = fieldworkGust(aOffset.xz, patchiness, phase, gustPhase);
+        float shade = clamp(0.30 + 0.42 * a + 0.28 * b + 0.10 * gust * uWindStrength, 0.0, 1.0);
+        vec3 color = mix(aRoot, aTip, pow(v, 0.8));
+        float tint = 0.82 + 0.18 * b + 0.08 * a + 0.14 * max(0.0, gust) * v * uWindStrength;
+        color *= tint;
 
         float ao = mix(0.54, 1.0, smoothstep(0.0, 0.55, v));
         vec3 ambient = uAmbientColor * (uAmbient * 0.72) * (0.60 + 0.40 * upness);
         float back = pow(max(dot(viewDir, uSunDir), 0.0), 2.2);
-        vec3 sun = uSunColor * uSunIntensity * (diff * 0.36 + 0.08 + back * 0.60);
-        vColor = color * (ambient + sun) * ao;
-        vColor += color * pow(v, 2.5) * uSunColor * (0.10 + back * 0.26) * uSunIntensity;
-        vFog = skyfieldFog(dist);
+        vec3 sun = uSunColor * uSunIntensity * (diff * 0.36 + 0.08 + back * 0.62);
+        float exposure = 0.60 + 0.68 * shade;
+        vColor = color * (ambient + sun) * ao * exposure;
+        float glow = pow(v, 4.0) * pow(a, 8.0) * 0.59;
+        vColor += color * glow * uSunColor * uSunIntensity * (0.55 + back * 1.2);
+        // A faint lift where the traveller disturbs the field.
+        vColor += color * (splatEnergy + playerEnergy) * 0.05 * uSunColor * uSunIntensity;
 
+        vFog = skyfieldFog(dist);
         gl_Position = projectionMatrix * viewMatrix * vec4(renderWorld, 1.0);
       }
     `,
@@ -167,17 +338,21 @@ export function createGrassMaterials(shared, interaction) {
       attribute vec3 aOffset;
       attribute vec4 aParams; // height, size, phase, tint
       attribute vec3 aColor;
-      uniform float uTime, uWindStrength, uSunIntensity, uAmbient;
+      uniform float uTime, uWindStrength, uSunIntensity, uAmbient, uFieldRadius, uDetail;
       uniform vec2 uOrigin, uWindDir, uFieldCenter;
       uniform vec3 uSunDir, uSunColor, uAmbientColor;
       varying vec2 vUv;
       varying vec3 vColor;
       varying float vFog;
       ${SPLAT_GLSL}
+      ${WIND_GLSL}
+      ${PLAYER_GLSL}
       ${FOG_GLSL}
       void main() {
-        float fieldFade = 1.0 - smoothstep(15.0, 34.0, distance(aOffset.xz, uFieldCenter));
-        if (fieldFade < 0.03) {
+        float ring = length(aOffset.xz - uFieldCenter);
+        float fade = 1.0 - smoothstep(uFieldRadius * 0.42, uFieldRadius * 0.92, ring);
+        float thin = smoothstep(uFieldRadius * 0.55, uFieldRadius * 0.95, ring);
+        if (fade < 0.03 || aParams.w < thin * (0.85 - 0.5 * uDetail)) {
           vUv = vec2(0.0);
           vColor = vec3(0.0);
           vFog = 1.0;
@@ -185,19 +360,22 @@ export function createGrassMaterials(shared, interaction) {
           return;
         }
         vUv = uv;
-        float height = aParams.x * (0.55 + 0.45 * fieldFade);
-        float size = aParams.y * (0.55 + 0.45 * fieldFade);
+        float height = aParams.x * (0.55 + 0.45 * fade);
+        float size = aParams.y * (0.55 + 0.45 * fade);
         float phase = aParams.z;
-        float energy;
-        vec2 push = applySplats(aOffset.xz, phase, uTime, energy);
-        vec2 wind = windBend(aOffset.xz, phase, uTime) * uWindStrength;
-        vec2 bend = wind * 0.95 + push * 1.25;
-        float bendLength = length(bend);
-        bend *= min(1.0, 1.35 / max(bendLength, 0.0001));
+        float tint = aParams.w;
+
+        float splatEnergy, playerEnergy;
+        vec2 splat = applySplats(aOffset.xz, phase, uTime, splatEnergy);
+        vec2 player = playerInfluence(aOffset.xz, uTime, playerEnergy);
+        vec2 wind = windBend(aOffset.xz, phase, 0.0, tint, 0.5, tint);
+        vec2 bend = wind * 0.95 + splat * 1.25 + player * 1.4;
+        float bendLen = length(bend);
+        bend *= min(1.0, 1.35 / max(bendLen, 0.0001));
 
         vec3 absWorld = aOffset;
         absWorld.xz += bend * (height * 0.9 + 0.15 * position.y);
-        absWorld.y += height * (1.0 - 0.18 * min(1.2, bendLength)) + 0.04;
+        absWorld.y += height * (1.0 - 0.18 * min(1.2, bendLen)) + 0.04;
 
         vec3 right = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
         vec3 up = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
@@ -206,7 +384,7 @@ export function createGrassMaterials(shared, interaction) {
         vec3 renderWorld = absWorld - vec3(uOrigin.x, 0.0, uOrigin.y);
         vec3 viewVec = cameraPosition - renderWorld;
         float dist = length(viewVec);
-        vec3 n = normalize(vec3(bend.x * 0.6, 1.0, bend.y * 0.6));
+        vec3 n = normalize(vec3(-bend.x * 0.6, 1.0, -bend.y * 0.6));
         float diff = max(dot(n, uSunDir), 0.0);
         float facing = abs(dot(normalize(viewVec), vec3(0.0, 0.0, 1.0)));
         float ao = 0.72 + 0.28 * facing;
@@ -253,8 +431,10 @@ export function createGrassMaterials(shared, interaction) {
   return { grass, flower, common, sync };
 }
 
-function bladeGeometry(offsets, params, roots, tips, count) {
+function bladeGeometry(offsets, params, params2, roots, tips, count) {
   const geometry = new THREE.InstancedBufferGeometry();
+  // A tapered ribbon with a mid segment for curvature: two base corners, two
+  // mid corners, and a tip. aV tracks the parametric height along the blade.
   const base = new Float32Array([
     -0.5, 0.0, 0.0,
     0.5, 0.0, 0.0,
@@ -268,6 +448,7 @@ function bladeGeometry(offsets, params, roots, tips, count) {
   geometry.setIndex([0, 2, 1, 1, 2, 3, 2, 4, 3]);
   geometry.setAttribute('aOffset', new THREE.InstancedBufferAttribute(offsets.subarray(0, count * 3), 3));
   geometry.setAttribute('aParams', new THREE.InstancedBufferAttribute(params.subarray(0, count * 4), 4));
+  geometry.setAttribute('aParams2', new THREE.InstancedBufferAttribute(params2.subarray(0, count * 4), 4));
   geometry.setAttribute('aRoot', new THREE.InstancedBufferAttribute(roots.subarray(0, count * 3), 3));
   geometry.setAttribute('aTip', new THREE.InstancedBufferAttribute(tips.subarray(0, count * 3), 3));
   geometry.instanceCount = count;
@@ -331,6 +512,7 @@ export function buildGrassTile(terrain, tx, tz, count) {
   const cap = Math.max(1, count);
   const offsets = new Float32Array(cap * 3);
   const params = new Float32Array(cap * 4);
+  const params2 = new Float32Array(cap * 4);
   const roots = new Float32Array(cap * 3);
   const tips = new Float32Array(cap * 3);
   let written = 0;
@@ -344,6 +526,13 @@ export function buildGrassTile(terrain, tx, tz, count) {
     const z = z0 + lz;
     const palette = terrain.paletteAt(x, z, weights, random);
     const y = terrain.heightAt(x, z);
+
+    // Fieldwork-style per-blade random keys: `a` (natural lean + glow), `b`
+    // (wind variation + width), `patchiness` (phase), `gustPhase` (thinning rnd).
+    const a = random();
+    const b = random();
+    const patchiness = random();
+    const gustPhase = random();
 
     let height;
     let width;
@@ -368,6 +557,10 @@ export function buildGrassTile(terrain, tx, tz, count) {
         height = 0.52 + random() * 0.72;
         width = 0.036 + random() * 0.036;
     }
+    // More natural per-blade variation in height and width.
+    height *= 0.72 + 0.56 * a;
+    width *= 0.62 + 0.76 * b;
+
     const phase = random() * Math.PI * 2;
     const yaw = random() * Math.PI * 2;
     const tint = random();
@@ -380,6 +573,10 @@ export function buildGrassTile(terrain, tx, tz, count) {
     params[written * 4 + 1] = width;
     params[written * 4 + 2] = phase;
     params[written * 4 + 3] = yaw;
+    params2[written * 4] = a;
+    params2[written * 4 + 1] = b;
+    params2[written * 4 + 2] = patchiness;
+    params2[written * 4 + 3] = gustPhase;
     roots[written * 3] = palette.root[0] * bright;
     roots[written * 3 + 1] = palette.root[1] * bright;
     roots[written * 3 + 2] = palette.root[2] * bright;
@@ -392,7 +589,7 @@ export function buildGrassTile(terrain, tx, tz, count) {
     written++;
   }
 
-  return bladeGeometry(offsets, params, roots, tips, written);
+  return bladeGeometry(offsets, params, params2, roots, tips, written);
 }
 
 /* Wildflower heads, billboarded in the shader. */

@@ -8,6 +8,7 @@ import {
   angleDelta,
   maxEnergyForLights
 } from '../src/player.js';
+import { WindField, sampleAmbientWind } from '../src/windfield.js';
 
 const SUN = [0.2, 0.6, 0.75];
 const FLAT = { heightAt: () => 0, normalAt: () => [0, 1, 0] };
@@ -270,4 +271,155 @@ test('yaw helpers and snapshots behave', () => {
   }
   assert.equal(snap.grounded, true);
   assert.equal(snap.flying, false);
+});
+
+/* ---- New momentum / stamina / wind / banking behaviour ---- */
+
+test('diving then pulling up converts speed into altitude', () => {
+  const p = makePlayer();
+  p.grounded = false;
+  p.flying = true;
+  p.y = 40;
+  p.vy = 0;
+  p.energy = 100;
+
+  // Dive: trade altitude for airspeed.
+  step(p, 1.2, { forward: 1, descend: true });
+  const speedAfterDive = p.groundSpeed;
+  assert.ok(speedAfterDive > 16, `a dive should build speed, got ${speedAfterDive}`);
+  assert.ok(p.vy < -8, `a dive should descend steeply, vy=${p.vy}`);
+
+  // Pull up: release the dive and let excess speed become lift.
+  let trough = p.y;
+  let peak = p.y;
+  let peakVy = 0;
+  for (let i = 0; i < 120; i++) {
+    p.update(DT, { forward: 1, right: 0, jump: false, ascend: false, descend: false, sprint: false }, 0, FLAT, SUN, i * DT);
+    if (p.y < trough) trough = p.y;
+    if (p.y > peak) peak = p.y;
+    if (p.vy > peakVy) peakVy = p.vy;
+  }
+  assert.ok(peakVy > 2, `excess speed should become climb, peak vy=${peakVy.toFixed(2)}`);
+  assert.ok(peak - trough > 2, `glider should soar ${(peak - trough).toFixed(2)}m from converted speed`);
+  assert.ok(p.groundSpeed < speedAfterDive, 'speed trades off for altitude');
+});
+
+test('powered climb drains stamina, ordinary gliding is free', () => {
+  const climber = makePlayer();
+  climber.grounded = false;
+  climber.flying = true;
+  climber.y = 40;
+  climber.vy = 0;
+  climber.energy = 100;
+  step(climber, 1.0, { forward: 1, ascend: true });
+  assert.ok(climber.energy < 83, `climbing drains energy, got ${climber.energy}`);
+  assert.ok(climber.stamina < 0.85, `stamina falls while climbing, got ${climber.stamina}`);
+
+  const glider = makePlayer();
+  glider.grounded = false;
+  glider.flying = true;
+  glider.y = 40;
+  glider.vy = 0;
+  glider.energy = 60;
+  step(glider, 1.0, { forward: 1 });
+  assert.equal(glider.energy, 60, 'gliding must not spend energy');
+  assert.equal(glider.stamina, 0.6, 'stamina mirrors energy/maxEnergy');
+});
+
+test('running out of energy causes a controlled descent, not a fall', () => {
+  const p = makePlayer();
+  p.grounded = false;
+  p.flying = true;
+  p.y = 30;
+  p.vy = 0;
+  p.energy = 0;
+  step(p, 1.0, { forward: 1, ascend: true }); // try to climb with no energy
+  assert.equal(p.grounded, false, 'still airborne, never an instant failure');
+  assert.ok(p.vy > -4 && p.vy < 1, `controlled sink, not a plummet, vy=${p.vy.toFixed(2)}`);
+  assert.ok(p.y < 30 && p.y > 25, `gentle descent, y=${p.y.toFixed(2)}`);
+});
+
+test('wind currents drift and lift a glider', () => {
+  // Tailwind carries the glider over the ground; a thermal lifts it.
+  const assist = makePlayer();
+  assist.grounded = false;
+  assist.flying = true;
+  assist.y = 30;
+  assist.vy = 0;
+  assist.energy = 100;
+  assist.wind = { sample: () => ({ x: 0, z: 6, y: 3 }) };
+  const z0 = assist.z;
+  const y0 = assist.y;
+  step(assist, 1.5, { forward: 1 });
+  assert.ok(assist.z - z0 > 14, `tailwind should carry the glider, dz=${(assist.z - z0).toFixed(1)}`);
+  assert.ok(assist.y > y0 + 0.5, `thermal lift should raise the glider, dy=${(assist.y - y0).toFixed(2)}`);
+  assert.ok(assist.airSpeed < assist.groundSpeed, 'ground speed includes the wind');
+
+  // Crosswind pushes the glider sideways.
+  const cross = makePlayer();
+  cross.grounded = false;
+  cross.flying = true;
+  cross.y = 30;
+  cross.vy = 0;
+  cross.energy = 100;
+  cross.wind = { sample: () => ({ x: 9, z: 0, y: 0 }) };
+  const x0 = cross.x;
+  step(cross, 1.5, { forward: 0 });
+  assert.ok(Math.abs(cross.x - x0) > 2, `crosswind should drift the glider, dx=${(cross.x - x0).toFixed(2)}`);
+});
+
+test('a glider banks into turns while flying', () => {
+  const right = makePlayer();
+  right.grounded = false;
+  right.flying = true;
+  right.y = 40;
+  right.vy = 0;
+  right.energy = 100;
+  step(right, 0.8, { forward: 1 });
+  step(right, 0.5, { right: 1 });
+  assert.ok(right.bank > 0.1, `steering right should bank right, bank=${right.bank.toFixed(3)}`);
+
+  const left = makePlayer();
+  left.grounded = false;
+  left.flying = true;
+  left.y = 40;
+  left.vy = 0;
+  left.energy = 100;
+  step(left, 0.8, { forward: 1 });
+  step(left, 0.5, { right: -1 });
+  assert.ok(left.bank < -0.1, `steering left should bank left, bank=${left.bank.toFixed(3)}`);
+});
+
+test('wind field is deterministic, seeded and has finite currents', () => {
+  const a = new WindField(FLAT, 42);
+  const b = new WindField(FLAT, 42);
+  const c = new WindField(FLAT, 99);
+  let same = true;
+  let varies = false;
+  for (let i = 0; i < 200; i++) {
+    const sa = a.sample(i * 3.7, i * 1.3, i * 0.1, 20);
+    const sb = b.sample(i * 3.7, i * 1.3, i * 0.1, 20);
+    const sc = c.sample(i * 3.7, i * 1.3, i * 0.1, 20);
+    if (sa.x !== sb.x || sa.z !== sb.z || sa.y !== sb.y) same = false;
+    if (sa.x !== sc.x || sa.z !== sc.z || sa.y !== sc.y) varies = true;
+    assert.ok([sa.x, sa.z, sa.y].every(Number.isFinite), 'wind must stay finite');
+  }
+  assert.equal(same, true, 'same seed and inputs give identical wind');
+  assert.equal(varies, true, 'different seeds give different wind');
+
+  // A river adds a localized, deactivatable boost on top of ambient wind.
+  const id = a.activateRiver(0, 0, 20, 1, 0, 8, 5, 4);
+  const boosted = a.sample(5, 0, 0, 10);
+  assert.ok(boosted.x > sampleAmbientWind(FLAT, 42, 5, 0, 0, 10).x, 'a river should boost the wind');
+  a.deactivateRiver(id);
+  assert.equal(a.sample(5, 0, 0, 10).x, sampleAmbientWind(FLAT, 42, 5, 0, 0, 10).x, 'deactivating a river restores ambient wind');
+});
+
+test('snapshot exposes the new momentum and stamina fields', () => {
+  const p = makePlayer();
+  step(p, 0.5, { forward: 1 });
+  const snap = p.snapshot();
+  for (const key of ['stamina', 'airSpeed', 'diving', 'glideRatio', 'impact']) {
+    assert.ok(key in snap, `snapshot missing ${key}`);
+  }
 });
