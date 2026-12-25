@@ -487,7 +487,7 @@ export class CameraRig {
       lookAhead: 0,
       followYaw: false,
       yawRate: 3,
-      rollGain: 0.9,
+      rollGain: 0.45,
       damping: 18,
       focusDamping: 9,
       climbPitch: 0.018,
@@ -500,11 +500,11 @@ export class CameraRig {
       case DIRECTOR_MODES.TAKEOFF:
         return { ...base, distance: 8.5, focusHeight: 1.6, pitchOffset: -0.24, fovAdd: 4, lookAhead: 0.18, followYaw: true, yawRate: 3.4, damping: 20, climbPitch: 0.02, pitchBiasClamp: 0.16 };
       case DIRECTOR_MODES.HIGH_GLIDE:
-        return { ...base, distance: 9.6, focusHeight: 1.7, pitchOffset: -0.08, fovAdd: 6, lookAhead: 0.34, followYaw: true, yawRate: 1.8, damping: 11, focusDamping: 6, rollGain: 1.0 };
+        return { ...base, distance: 9.6, focusHeight: 1.9, pitchOffset: -0.08, fovAdd: 6, lookAhead: 0.34, followYaw: true, yawRate: 1.8, damping: 11, focusDamping: 6, rollGain: 0.5 };
       case DIRECTOR_MODES.LOW_GLIDE:
         return { ...base, distance: 7.6, focusHeight: 1.4, pitchOffset: -0.14, fovAdd: 3, lookAhead: 0.22, followYaw: true, yawRate: 2.4, damping: 16, focusDamping: 8 };
       case DIRECTOR_MODES.DIVING:
-        return { ...base, distance: 8.0, focusHeight: 1.6, pitchOffset: 0.16, fovAdd: 10, lookAhead: 0.3, followYaw: true, yawRate: 2.6, damping: 20, rollGain: 1.1, climbPitch: 0.03, pitchBiasClamp: 0.2 };
+        return { ...base, distance: 8.0, focusHeight: 1.8, pitchOffset: 0.16, fovAdd: 10, lookAhead: 0.3, followYaw: true, yawRate: 2.6, damping: 20, rollGain: 0.55, climbPitch: 0.03, pitchBiasClamp: 0.2 };
       case DIRECTOR_MODES.LANDING:
         return { ...base, distance: 7.8, focusHeight: 1.4, pitchOffset: 0.06, fovAdd: 1, lookAhead: 0.08, followYaw: true, yawRate: 3.0, damping: 22 };
       case DIRECTOR_MODES.SOUL:

@@ -20,6 +20,9 @@ export function createCape(shared, opts = {}) {
   const topZ = opts.topZ ?? -0.14;
   const topHalf = opts.topHalfWidth ?? 0.22;
   const bottomHalf = opts.bottomHalfWidth ?? 0.42;
+  const torsoY0 = opts.torsoY0 ?? 0.24;
+  const torsoY1 = opts.torsoY1 ?? 0.98;
+  const torsoR = opts.torsoR ?? 0.19;
 
   const rest = new Float32Array(count * 3);
   for (let r = 0; r < rows; r++) {
@@ -231,8 +234,8 @@ export function createCape(shared, opts = {}) {
       const x = pos[i3];
       const y = pos[i3 + 1];
       let z = pos[i3 + 2];
-      if (y > 0.24 && y < 0.98) {
-        const r = 0.19;
+      if (y > torsoY0 && y < torsoY1) {
+        const r = torsoR;
         const d2 = x * x + z * z;
         if (d2 < r * r) {
           const d = Math.sqrt(d2) || 1e-4;

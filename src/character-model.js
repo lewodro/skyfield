@@ -17,8 +17,9 @@ import { clamp, smoothstep } from './noise.js';
  */
 
 const MODEL_URL = './vendor/kaykit-hooded-rogue.glb';
-const SCALE = 0.7;
+const SCALE = 0.85;
 const FACING_YAW = 0; // model faces +Z (chest forward); flip to Math.PI if needed
+const PIVOT_Y = 0.72; // body-rotation pivot height (waist/chest) for prone flight
 
 const HIDDEN = new Set([
   'Knife_Offhand', '1H_Crossbow', '2H_Crossbow', 'Knife', 'Throwable',
@@ -54,44 +55,21 @@ function makeShadowTexture() {
   return new THREE.CanvasTexture(canvas);
 }
 
-/* Procedural flight pose: near-identity-rest torso/leg/head bones are rotated
- * around clean local axes so we never fight the rig's authored arm rotations. */
-function applyFlightPose(b, state, t) {
+/* Procedural flight pose layered on top of the prone body pivot. The whole
+ * body is pitched forward by `pivot.rotation.x` (wingsuit glide); here we only
+ * lift the head to look ahead and add a slight torso arch. Legs/arms keep the
+ * frozen mixer pose (arms out = wings) because their rest rotations are
+ * non-identity. */
+function applyFlightPose(b, state, t, bodyPitch) {
   const dive = clamp((state.vy || 0) / -9, 0, 1) * (state.diving ? 1 : 0.6);
   const climb = clamp((state.vy || 0) / 7, 0, 1);
-  const bank = clamp(state.bank || 0, -0.7, 0.7);
-
-  const torsoPitch = 0.28 - dive * 1.05 + climb * 0.35; // glide lean -> dive forward -> climb up
-  const torsoRoll = -bank * 0.55;
-  const headPitch = 0.12 + dive * 0.4 - climb * 0.25;
-  const legPitch = -0.5 - dive * 0.5 + climb * 0.2;     // legs trail, tuck in a dive
-
   const q = new THREE.Quaternion();
   const axis = new THREE.Vector3();
 
-  if (b.spine) b.spine.quaternion.slerp(q.setFromAxisAngle(axis.set(1, 0, 0), torsoPitch), t);
-  if (b.chest) b.chest.quaternion.slerp(q.setFromAxisAngle(axis.set(1, 0, 0), torsoPitch * 0.35), t);
+  const headPitch = clamp(-bodyPitch * 0.62 - dive * 0.15 + climb * 0.3, -1.05, 0.25);
   if (b.head) b.head.quaternion.slerp(q.setFromAxisAngle(axis.set(1, 0, 0), headPitch), t);
-
-  // Whole-torso roll for banking (apply to chest around local -Z to lean into the turn).
-  if (b.chest) {
-    const cur = b.chest.quaternion;
-    const pitch = new THREE.Quaternion().setFromAxisAngle(axis.set(1, 0, 0), torsoPitch * 0.35);
-    const roll = new THREE.Quaternion().setFromAxisAngle(axis.set(0, 0, 1), torsoRoll);
-    pitch.multiply(roll);
-    cur.slerp(pitch, t);
-  }
-
-  for (const side of ['l', 'r']) {
-    const upper = b['upperleg.' + side];
-    if (upper) {
-      upper.quaternion.slerp(q.setFromAxisAngle(axis.set(1, 0, 0), legPitch), t);
-    }
-    const lower = b['lowerleg.' + side];
-    if (lower) {
-      lower.quaternion.slerp(q.setFromAxisAngle(axis.set(1, 0, 0), dive * 0.9 + climb * 0.25), t);
-    }
-  }
+  if (b.spine) b.spine.quaternion.slerp(q.setFromAxisAngle(axis.set(1, 0, 0), -0.1 - dive * 0.2 + climb * 0.25), t);
+  if (b.chest) b.chest.quaternion.slerp(q.setFromAxisAngle(axis.set(1, 0, 0), -0.05 + climb * 0.1), t);
 }
 
 export function createCharacter(scene, shared, group) {
@@ -105,8 +83,17 @@ export function createCharacter(scene, shared, group) {
     bones: {},
     actions: {},
     _flight: 0,
+    _pitch: 0,
+    _roll: 0,
     _groundPose: []
   };
+
+  // Body pivot: the model sits inside it so flight can pitch/roll the whole
+  // body prone like a wingsuit, without pitching the cape or the shadow.
+  const pivot = new THREE.Group();
+  pivot.position.y = PIVOT_Y;
+  group.add(pivot);
+  controller.pivot = pivot;
 
   // Contact shadow (kept outside the body group, in world space).
   const shadow = new THREE.Mesh(
@@ -119,7 +106,10 @@ export function createCharacter(scene, shared, group) {
   controller.shadow = shadow;
 
   // Physical cloth cape (independent of the GLB) with a soul-reactive hem.
-  const cape = createCape(shared);
+  const cape = createCape(shared, {
+    topY: 1.02, bottomY: 0.16, topHalfWidth: 0.25, bottomHalfWidth: 0.5,
+    torsoY0: 0.3, torsoY1: 1.15, torsoR: 0.22
+  });
   group.add(cape.mesh);
   controller.cape = cape.mesh;
 
@@ -129,7 +119,8 @@ export function createCharacter(scene, shared, group) {
       const model = gltf.scene;
       model.traverse((o) => { if (o.isMesh && HIDDEN.has(o.name)) o.visible = false; });
       model.scale.setScalar(SCALE);
-      group.add(model);
+      model.position.y = -PIVOT_Y;
+      pivot.add(model);
       controller.model = model;
 
       let skinnedMesh = null;
@@ -196,6 +187,19 @@ export function createCharacter(scene, shared, group) {
     // Smooth flight blend.
     this._flight += ((flying ? 1 : 0) - this._flight) * (1 - Math.exp(-6 * dt));
 
+    // Prone wingsuit pitch (whole body) + modest bank roll. Smoothed so the
+    // body never snaps or wobbles.
+    const dive = clamp((state.vy || 0) / -9, 0, 1) * (state.diving ? 1 : 0.6);
+    const climb = clamp((state.vy || 0) / 7, 0, 1);
+    const targetPitch = flying ? 1.08 + dive * 0.32 - climb * 0.55 : 0;
+    this._pitch += (targetPitch - this._pitch) * (1 - Math.exp(-5 * dt));
+    const targetRoll = flying ? -clamp(state.bank || 0, -0.6, 0.6) * 0.5 : 0;
+    this._roll += (targetRoll - this._roll) * (1 - Math.exp(-4 * dt));
+    if (pivot) {
+      pivot.rotation.x = this._pitch;
+      pivot.rotation.z = this._roll;
+    }
+
     if (!controller.ready) {
       // Keep the shadow visible even before the model arrives.
       updateShadow(state);
@@ -218,8 +222,8 @@ export function createCharacter(scene, shared, group) {
       set(a.jumpFall, airW);
       set(a.jumpLand, 0);
     } else {
-      // Flight: pause the mixer and pose the bones procedurally.
-      applyFlightPose(controller.bones, state, this._flight);
+      // Flight: pause the mixer and pose the head/torso on top of the prone pivot.
+      applyFlightPose(controller.bones, state, this._flight, this._pitch);
     }
 
     updateShadow(state);

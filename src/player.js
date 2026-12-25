@@ -444,9 +444,11 @@ export class Player {
       const targetYaw = Math.atan2(this.groundVX, this.groundVZ);
       const rate = this.grounded ? 10 : 5.5;
       this.yaw = approachAngle(this.yaw, targetYaw, rate, dt);
-      this.lastYawChange = angleDelta(previousYaw, this.yaw) / Math.max(dt, 0.0001);
+      const rawYawChange = angleDelta(previousYaw, this.yaw) / Math.max(dt, 0.0001);
+      // Low-pass the yaw rate so banking doesn't wobble on frame-to-frame noise.
+      this.lastYawChange += (rawYawChange - this.lastYawChange) * (1 - Math.exp(-8 * dt));
     } else {
-      this.lastYawChange *= 0.9;
+      this.lastYawChange *= Math.exp(-6 * dt);
     }
 
     // Lean into turns while flying (bank/roll), and a touch when strafing on foot.
