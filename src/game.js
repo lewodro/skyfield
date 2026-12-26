@@ -262,6 +262,7 @@ export class Game {
     this.sky = createSky(this.scene);
     this.sky.setClouds(this.quality.clouds);
     this.sky.setDetail(this.qualityKey !== 'minimal');
+    this.sky.setIslands(this.qualityKey);
     this.world = new World({
       scene: this.scene,
       terrain: this.terrain,
@@ -474,6 +475,7 @@ export class Game {
     this.post.setMsaa(msaaFor(key));
     this.sky.setClouds(this.quality.clouds);
     this.sky.setDetail(key !== 'minimal');
+    this.sky.setIslands(key);
     this.atmosphere.setQuality(key);
     this.ui.setQuality(key);
     this.resize(true);
@@ -1004,6 +1006,10 @@ export class Game {
       lastLanding: p.lastLanding,
       diving: p.diving,
       airSpeed: p.airSpeed,
+      pitch: p.pitch,
+      mode: p.mode,
+      stamina: p.stamina,
+      flare: p.flare,
       soulInteraction: this.souls ? this.souls.soulInteraction : 0,
       souls: this.souls ? this.souls.connected : 0,
       time: this.time,
@@ -1054,6 +1060,8 @@ export class Game {
       return 'Resting';
     }
     if (!p.flying) return p.vy >= 0 ? 'Leaping' : 'Falling';
+    if (p.mode === 'landing') return 'Landing';
+    if (p.mode === 'takeoff') return 'Taking wing';
     if (p.energy <= 0.05) return p.vy < -4 ? 'Diving' : 'Winging it';
     if (p.updraft > 0.2) return 'Riding the lift';
     if (p.vy > 1.2) return 'Climbing';
@@ -1256,6 +1264,9 @@ export class Game {
     p.airTime = 1;
     p.jumpTime = 1;
     p.energy = Math.max(p.energy, 60);
+    p.vx = Math.sin(p.yaw) * 12;
+    p.vz = Math.cos(p.yaw) * 12;
+    p._flActive = false;
     this.bursts.spawn(p.x, p.y, p.z, 10, 2.2);
     return p.snapshot();
   }

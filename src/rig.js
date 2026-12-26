@@ -352,7 +352,7 @@ function buildBody(acc) {
       skin3(BONE['foreArm' + s], BONE['hand' + s], BONE['hand' + s], 0.5, 0.3), MAT.skin, true);
   }
 
-  /* --- Head is fully hooded (faceless). Hood dome + pointed back tip. --- */
+  /* --- Hooded head with a warm face peeking from the opening. --- */
   lathe(acc, [[1.38, 0.085], [1.44, 0.12], [1.50, 0.145], [1.56, 0.14], [1.62, 0.11], [1.66, 0.055]], {
     cx: 0, cz: -0.02, radial: 14,
     skinAt: (y) => skin3(BONE.neck, BONE.head, BONE.hood, (y - 1.38) / 0.28, 0.4),
@@ -361,6 +361,12 @@ function buildBody(acc) {
   });
   tube(acc, [0, 1.62, -0.02], [0, 1.72, -0.16], 0.06, 0.0, 10,
     [[BONE.hood, 1]], MAT.hood, false);
+  lathe(acc, [[1.46, 0.055], [1.52, 0.072], [1.58, 0.058]], {
+    cx: 0, cz: 0.055, radial: 10,
+    skinAt: () => [[BONE.head, 1]],
+    matAt: () => MAT.skin,
+    capTop: true, capBottom: true
+  });
 
   /* --- Scarf collar --- */
   torus(acc, { y: 1.40, R: 0.085, r: 0.042, ringSeg: 20, tubeSeg: 9, skinPairs: [[BONE.neck, 1]], mat: MAT.scarf });

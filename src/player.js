@@ -51,7 +51,19 @@ export const FLIGHT = {
   nosePitch: -0.30,     // W gentle nose-down angle
   pullUpPitch: 0.5,     // S pull-up angle
   updraftLift: 3.0,     // vertical lift per unit updraft (m/s)
+  flareHeight: 2.6,     // landing flare begins this far above the ground (m)
+  flarePitch: -0.035,   // shallow sink during the landing flare
   ceiling: 280
+};
+
+export const FLIGHT_MODES = {
+  GROUND: 'ground',
+  AIRBORNE: 'airborne',
+  TAKEOFF: 'takeoff',
+  POWERED: 'powered',
+  GLIDE: 'glide',
+  DIVE: 'dive',
+  LANDING: 'landing'
 };
 
 export const PLAYER = {
@@ -168,6 +180,9 @@ export class Player {
     this._wasStalled = false;
     this._wasSoaring = false;
     this._wasGliding = false;
+    this.mode = FLIGHT_MODES.GROUND;
+    this._takeoffAge = 0;
+    this._flare = 0;
   }
 
   spawn(point) {
@@ -191,6 +206,9 @@ export class Player {
     this._flSpeed = 0;
     this._flPitch = 0;
     this._flYawRate = 0;
+    this.mode = FLIGHT_MODES.GROUND;
+    this._takeoffAge = 0;
+    this._flare = 0;
     this.stamina = this.maxEnergy > 0 ? this.energy / this.maxEnergy : 0;
   }
 
@@ -211,6 +229,9 @@ export class Player {
     this._flSpeed = 0;
     this._flPitch = 0;
     this._flYawRate = 0;
+    this.mode = FLIGHT_MODES.GROUND;
+    this._takeoffAge = 0;
+    this._flare = 0;
   }
 
   setLights(lights) {
@@ -327,6 +348,7 @@ export class Player {
             this.flying = true;
             this.vy = Math.max(this.vy, 0.8);
             this.energy = Math.max(0, this.energy - 2);
+            this._takeoffAge = 0;
             this.events.push('fly');
           }
         } else {
@@ -384,13 +406,24 @@ export class Player {
         if (!powered && this._flSpeed < FLIGHT.minSpeed * 1.08 && targetPitch > trimPitch) {
           targetPitch = trimPitch;
         }
+        // Landing flare: near the ground, raise the nose so a fast glide
+        // settles instead of slamming in. Momentum stays forward.
+        this._flare = 0;
+        if (!powered && !diving && altitude < FLIGHT.flareHeight && this._flSpeed > 6) {
+          this._flare = 1 - smoothstep(0.35, FLIGHT.flareHeight, altitude);
+          targetPitch = targetPitch + (FLIGHT.flarePitch - targetPitch) * this._flare * 0.72;
+          // Keep the path descending so a flare never turns into a hover.
+          targetPitch = Math.min(targetPitch, -0.025);
+        }
+
         this._flPitch += (targetPitch - this._flPitch) * (1 - Math.exp(-FLIGHT.pitchResponse * dt));
 
         // --- speed: gravity along the path + quadratic drag + powered thrust ---
         let accel = -FLIGHT.gravity * Math.sin(this._flPitch) - D * this._flSpeed * this._flSpeed;
         if (powered) accel += FLIGHT.thrust;
-        // A steady glide also eases toward its aerodynamic trim speed, so
-        // releasing Space after a climb settles into the glide briskly.
+        // A steady glide eases toward trim speed. The recovery is deliberately
+        // slower than the pitch change so releasing Space keeps the climb's
+        // forward momentum and the path arcs into a glide instead of stalling.
         if (!powered && !diving && !pullUp) {
           const trimSpeed = Math.sqrt(
             (FLIGHT.gravity * Math.sin(Math.atan2(D, Math.max(1e-4, L)))) / Math.max(1e-5, D)
@@ -399,8 +432,8 @@ export class Player {
         }
         this._flSpeed += accel * dt;
 
-        // Arcade assists: never stall into a vertical drop while gliding, and
-        // never exceed the dive speed cap.
+        // Never stall into a vertical drop while gliding, and never exceed
+        // the dive speed cap. The floor eases in so speed still feels inertial.
         if (!diving && this._flSpeed < FLIGHT.minSpeed) {
           this._flSpeed += (FLIGHT.minSpeed - this._flSpeed) * (1 - Math.exp(-6 * dt));
         }
@@ -436,6 +469,7 @@ export class Player {
         }
 
         this.pitch = this._flPitch;
+        this._takeoffAge += dt;
 
         // State-transition events for audio/camera.
         this._emitFlightEvents(powered, diving, this._flSpeed);
@@ -510,7 +544,19 @@ export class Player {
     if (!wasGrounded && this.grounded) {
       this.lastLanding = clamp(this.impact * 0.15, 0, 1);
     }
+
+    this.mode = this._resolveMode();
     return this.events;
+  }
+
+  _resolveMode() {
+    if (this.grounded) return FLIGHT_MODES.GROUND;
+    if (!this.flying) return FLIGHT_MODES.AIRBORNE;
+    if (this._flare > 0.35) return FLIGHT_MODES.LANDING;
+    if (this._takeoffAge < 0.45) return FLIGHT_MODES.TAKEOFF;
+    if (this.diving) return FLIGHT_MODES.DIVE;
+    if (this.vy > 1.2) return FLIGHT_MODES.POWERED;
+    return FLIGHT_MODES.GLIDE;
   }
 
   /* Landing: soft touchdown that keeps some forward roll on gentle arrivals. */
@@ -525,8 +571,11 @@ export class Player {
     this.updraft = 0;
     this.impact = impact;
     this._flActive = false;
+    this._flare = 0;
+    this._takeoffAge = 0;
+    this.mode = FLIGHT_MODES.GROUND;
     // Smooth rollout: gentle landings keep most of their speed.
-    const keep = clamp(1 - impact * 0.05, 0.4, 1);
+    const keep = clamp(1 - impact * 0.045, 0.48, 1);
     this.vx *= keep;
     this.vz *= keep;
     if (wasFlying || this.airTime > 0.1 || impact > 2) {
@@ -574,7 +623,9 @@ export class Player {
       diving: this.diving,
       glideRatio: this.glideRatio,
       impact: this.impact,
-      pitch: this.pitch
+      pitch: this.pitch,
+      mode: this.mode,
+      flare: this._flare
     };
   }
 }

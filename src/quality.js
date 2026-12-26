@@ -11,7 +11,9 @@ export const QUALITY = {
     pixelRatio: 1.25,
     bloom: false,
     clouds: 2,
-    motesRadius: 3
+    motesRadius: 3,
+    islands: 4,
+    bladeSegments: 10
   },
   medium: {
     key: 'medium',
@@ -23,7 +25,9 @@ export const QUALITY = {
     pixelRatio: 1.6,
     bloom: true,
     clouds: 3,
-    motesRadius: 4
+    motesRadius: 4,
+    islands: 6,
+    bladeSegments: 10
   },
   high: {
     key: 'high',
@@ -35,7 +39,9 @@ export const QUALITY = {
     pixelRatio: 2,
     bloom: true,
     clouds: 3,
-    motesRadius: 5
+    motesRadius: 5,
+    islands: 8,
+    bladeSegments: 10
   }
 };
 
@@ -51,7 +57,9 @@ QUALITY.minimal = {
   pixelRatio: 0.5,
   bloom: false,
   clouds: 0,
-  motesRadius: 2
+  motesRadius: 2,
+  islands: 0,
+  bladeSegments: 10
 };
 
 export function pickInitialQuality() {

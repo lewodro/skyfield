@@ -17,7 +17,8 @@ import { SPLAT_COUNT } from './interaction.js';
  *   reeds    (wet lowland)               — a very tall thin stalk with a plume
  *   fern     (wild)                      — a frond of leaflets (own geometry)
  *
- * grass/wheat/lavender/reeds share one ribbon geometry and are told apart by a
+ * grass/wheat/lavender/reeds share Fieldwork's 10-vertex curved blade (five
+ * left/right pairs, v = 0, 0.25, 0.5, 0.75, 1) and are told apart by a
  * per-instance `aType` plus a per-instance seed head (`aHead` start/amount/blend
  * and `aHeadColor`); ferns use a second instanced geometry but the same material.
  *
@@ -391,18 +392,21 @@ export function createGrassMaterials(shared, interaction) {
         float bendLen = length(bend);
         bend *= min(1.0, 1.8 / max(bendLen, 0.0001));
 
-        // Fieldwork blade shape: quadratic bend + natural lean + arch droop.
-        // Ferns (aType >= 4) arch and droop a little harder, like a frond.
+        // Fieldwork 10-vertex blade: quadratic bend, natural lean, lateral
+        // spread and arch droop. Width tapers as (1 - v²) so the tip stays
+        // a point rather than a flat card. Ferns arch harder, like a frond.
         vec3 absWorld = aOffset;
         absWorld.y -= 0.045;
         float vv = v * v;
         vec2 side = vec2(cos(yaw), sin(yaw));
         vec2 perp = vec2(-side.y, side.x);
+        float arch = 1.0 + 1.4 * step(3.5, aType);
+        float spread = 1.0 + 1.6 * step(3.5, aType);
         absWorld.xz += side * position.x * width * (1.0 - vv);
         absWorld.xz += bend * height * vv;
         absWorld.xz += side * (0.10 * v * (a - 0.5)) * height;
-        absWorld.xz += perp * ((a - 0.5) * vv * 0.36) * height;
-        float droop = min(0.72, 0.19 * bendLen * bendLen * 1.3 * (1.0 + 0.55 * step(3.5, aType)));
+        absWorld.xz += perp * ((a - 0.5) * vv * 0.60 * spread) * height;
+        float droop = min(0.68, 0.19 * bendLen * bendLen * arch);
         absWorld.y += position.y * height * (1.0 - droop * vv);
 
         vec3 renderWorld = absWorld - vec3(uOrigin.x, 0.0, uOrigin.y);
@@ -568,20 +572,30 @@ export function createGrassMaterials(shared, interaction) {
   return { grass, flower, common, sync };
 }
 
-/* The tapered ribbon shared by grass / wheat / lavender / reeds. Two base
- * corners, two mid corners, two head corners (so the seed head reads as a
- * bulge rather than a spear) and a tip. aV tracks parametric height. */
+/* Fieldwork's 10-vertex curved blade: five left/right pairs drawn as a
+ * triangle strip. `aV` is 0 at the root and 1 at the tip (steps of 0.25).
+ * The shader tapers width with (1 - v²) and bends the spine with v², so
+ * the extra segments read as a living curve rather than a flat card. */
+export const BLADE_VERTEX_COUNT = 10;
 const RIBBON_POS = new Float32Array([
-  -0.5, 0.0, 0.0,
-   0.5, 0.0, 0.0,
-  -0.30, 0.50, 0.0,
-   0.30, 0.50, 0.0,
-  -0.20, 0.78, 0.0,
-   0.20, 0.78, 0.0,
-   0.0, 1.0, 0.0
+  -0.5, 0.00, 0.0,
+   0.5, 0.00, 0.0,
+  -0.5, 0.25, 0.0,
+   0.5, 0.25, 0.0,
+  -0.5, 0.50, 0.0,
+   0.5, 0.50, 0.0,
+  -0.5, 0.75, 0.0,
+   0.5, 0.75, 0.0,
+  -0.5, 1.00, 0.0,
+   0.5, 1.00, 0.0
 ]);
-const RIBBON_V = new Float32Array([0, 0, 0.5, 0.5, 0.78, 0.78, 1.0]);
-const RIBBON_INDEX = [0, 2, 1, 1, 2, 3, 2, 4, 3, 3, 4, 5, 4, 6, 5];
+const RIBBON_V = new Float32Array([0, 0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1, 1]);
+const RIBBON_INDEX = [
+  0, 2, 1, 1, 2, 3,
+  2, 4, 3, 3, 4, 5,
+  4, 6, 5, 5, 6, 7,
+  6, 8, 7, 7, 8, 9
+];
 
 /* A fern frond: a spine of paired, drooping leaflets. Six leaflet pairs fan
  * out from the centre line, widest in the middle and tapering toward the tip

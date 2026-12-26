@@ -444,15 +444,18 @@ export class CameraRig {
 
     // Roll into turns while flying for a banking feel (smooth, subtle).
     const targetRoll = flyBlend * clamp(player.bank * p.rollGain, -0.34, 0.34);
-    this.roll += (targetRoll - this.roll) * (1 - Math.exp(-5 * dt));
+    this.roll += (targetRoll - this.roll) * (1 - Math.exp(-4.2 * dt));
     if (Math.abs(this.roll) > 1e-4) this.camera.rotateZ(this.roll);
 
-    // Speed-dependent FOV: opens up with speed, a touch more in a dive.
+    // Speed-dependent FOV: opens with airspeed, more in a dive, eases back
+    // as the glide settles so the horizon never snaps.
+    const air = player.airSpeed || speed;
+    const diveKick = player.diving ? clamp((-player.vy - 4) * 0.35, 1.5, 4.5) : 0;
     const speedKick = flyBlend
-      ? clamp((speed - 8) * 0.5, 0, 6) + (player.diving ? 2 : 0)
+      ? clamp((air - 8) * 0.55, 0, 7.5) + diveKick
       : clamp((player.groundSpeed - 6) * 0.5, 0, 2.5);
     const targetFov = this.baseFov + portrait * 18 + p.fovAdd + speedKick;
-    this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-3 * dt));
+    this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-2.4 * dt));
     this.camera.updateProjectionMatrix();
 
     this._lastWorldFocus.set(sfx, sfy, sfz);

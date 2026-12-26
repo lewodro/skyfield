@@ -106,6 +106,8 @@ test('quality presets scale from featherlight to lush', () => {
     assert.ok(q.flowers >= 0);
     assert.ok(q.pixelRatio >= 1 && q.pixelRatio <= 2.5);
     assert.ok(q.clouds >= 1 && q.clouds <= 3);
+    assert.ok(q.islands >= 4 && q.islands <= 8);
+    assert.equal(q.bladeSegments, 10);
   }
   assert.ok(QUALITY.low.blades < QUALITY.medium.blades && QUALITY.medium.blades < QUALITY.high.blades);
   assert.ok(QUALITY.low.terrainRadius < QUALITY.medium.terrainRadius && QUALITY.medium.terrainRadius < QUALITY.high.terrainRadius);

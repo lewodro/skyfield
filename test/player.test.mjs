@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   Player,
   PLAYER,
+  FLIGHT_MODES,
   forwardVector,
   rightVector,
   angleDelta,
@@ -513,4 +514,34 @@ test('flight trajectory is frame-rate independent', () => {
   const d = (p, q) => Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z);
   assert.ok(d(a, b) < 1.2, `30 vs 60 Hz drift ${d(a, b).toFixed(3)} m`);
   assert.ok(d(b, c) < 0.6, `60 vs 120 Hz drift ${d(b, c).toFixed(3)} m`);
+});
+
+test('releasing Space while carrying forward momentum never drops vertically', () => {
+  const p = makePlayer();
+  takeOff(p);
+  step(p, 1.2, { ascend: true, forward: 1 });
+  const vx = p.vx;
+  const vz = p.vz;
+  const horiz = Math.hypot(vx, vz);
+  assert.ok(horiz > 6, `climb should carry forward speed, got ${horiz.toFixed(2)}`);
+  step(p, 0.35, {});
+  const after = Math.hypot(p.vx, p.vz);
+  assert.ok(after > horiz * 0.55, `release must keep forward momentum, ${after.toFixed(2)} vs ${horiz.toFixed(2)}`);
+  assert.ok(p.vy > -6, `release must not become a vertical drop, vy=${p.vy.toFixed(2)}`);
+  assert.equal(p.flying, true);
+  assert.ok(p.mode === FLIGHT_MODES.GLIDE || p.mode === FLIGHT_MODES.POWERED || p.mode === FLIGHT_MODES.TAKEOFF);
+});
+
+test('flight modes progress from takeoff through powered climb into a glide', () => {
+  const p = makePlayer();
+  assert.equal(p.mode, FLIGHT_MODES.GROUND);
+  takeOff(p);
+  assert.equal(p.flying, true);
+  step(p, 0.8, { ascend: true });
+  assert.ok(p.mode === FLIGHT_MODES.POWERED || p.mode === FLIGHT_MODES.TAKEOFF, `expected climb, got ${p.mode}`);
+  p.y = 40;
+  step(p, 1.4, {});
+  assert.equal(p.mode, FLIGHT_MODES.GLIDE);
+  step(p, 0.6, { descend: true });
+  assert.equal(p.mode, FLIGHT_MODES.DIVE);
 });

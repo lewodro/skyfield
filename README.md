@@ -75,7 +75,7 @@ node server.js --port 8080 --host 0.0.0.0   # or PORT=8080 HOST=0.0.0.0 node ser
 - **A layered sky.** A procedural sky dome with drifting clouds and a sun halo, 900 stars that fade in at night, and three translucent cloud sheets anchored in world space that pool in the valleys and drift past as you climb above them.
 - **Lights, pollen and bursts.** Additive point sprites handle floating motes, collection bursts, near-camera pollen that makes the wind visible, fireflies and rain streaks.
 - **A piano for every hour.** A slow, generative piano plays in D major over a four-chord cycle. Tempo, density, register and chord order follow the current mood — bright mornings, warm golden hour, sparse nights, low storms — and melody notes float in from the D major pentatonic. Each note is built from five additive partials with per-partial decay, a soft hammer tick, a velocity-opened low-pass, stereo spread and the same convolution reverb as the chimes. The harmony changes on the next bar line when the sky turns.
-- **A traveller with a cloth cape.** The figure, hood, robe, scarf and lantern are primitives with a CPU-simulated ribbon cape that spreads like wings and trails in flight.
+- **A hooded adventurer with a cloth cape.** The figure is an original skinned procedural rig — hood, tunic, robe, scarf, boots and lantern — with blended walk, run, jump, glide, dive and landing poses. A CPU-simulated cape trails from the shoulders and reacts to airspeed, wind, banking and boosts.
 - **A floating origin.** Each frame everything is drawn relative to an origin that jumps forward in 128 m steps whenever you stray more than 640 m. Terrain meshes shift; grass, flowers, motes and particles subtract the origin in their shaders. You can fly for hours without losing precision.
 
 ## Controls for the world itself
@@ -94,11 +94,11 @@ Settings, your position (last time you stood on the ground), lights, energy and 
 
 ### Quality presets
 
-| Preset | Terrain radius | Grass tiles | Blades / tile | Flowers / tile | Max pixel ratio | Clouds | Bloom |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Featherlight | 4 | 2 rings (5 × 5) | 1,300 | 30 | 1.25 | 2 | off |
-| Balanced | 6 | 3 rings (7 × 7) | 1,800 | 52 | 1.6 | 3 | on |
-| Lush | 7 | 3 rings (7 × 7) | 2,400 | 68 | 2.0 | 3 | on |
+| Preset | Terrain radius | Grass tiles | Blades / tile | Flowers / tile | Max pixel ratio | Clouds | Islands | Bloom |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Featherlight | 4 | 2 rings (5 × 5) | 1,300 | 30 | 1.25 | 2 | 4 | off |
+| Balanced | 6 | 3 rings (7 × 7) | 1,800 | 52 | 1.6 | 3 | 6 | on |
+| Lush | 7 | 3 rings (7 × 7) | 2,400 | 68 | 2.0 | 3 | 8 | on |
 
 Phones and coarse-pointer devices default to Featherlight; desktops start on Balanced. Balanced renders about 88,000 grass blades and a 768 m view radius. Rain points and fireflies scale with the preset too: 900 / 1,700 / 2,400 raindrops and 56 / 100 / 140 fireflies on Featherlight / Balanced / Lush (the hidden `minimal` preset uses 260 and 28). If the frame rate stays below 24 fps for a few seconds outside test mode, Skyfield lowers its internal render scale in small steps (never below 62%) instead of dropping controls; after several seconds above 55 fps it climbs back toward native resolution. A hidden `minimal` preset (`?quality=minimal`) strips the world to a handful of chunks for software renderers and very old machines; it is also what the CI browser test uses.
 
@@ -166,7 +166,10 @@ src/
   interaction.js      12-splat persistent field with analytic spring response
   motes.js            light motes, collection bursts, pollen
   post.js             HDR target → bloom → ACES/sRGB composite with grade, vignette, grain
-  avatar.js           procedural traveller and CPU cloth cape
+  avatar.js           skinned procedural traveller, pose blender and CPU cloth cape
+  character.js        locomotion clip weights and animation blending
+  pose.js             walk / run / jump / glide / dive / landing poses
+  rig.js              articulated skeleton and skinned body mesh
   player.js           pure walking/flight/energy/updraft simulation (runs in Node)
   camera.js           third-person orbit camera, terrain avoidance, portrait framing
   input.js            keyboard, mouse, touch joystick and hold buttons

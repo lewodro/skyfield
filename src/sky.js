@@ -54,6 +54,8 @@ export function createSky(scene) {
         col += uSunColor * pow(sd, 4.0) * 0.16 * (1.0 - smoothstep(-0.05, 0.50, e));
         col += uSunColor * pow(sd, 18.0) * 0.42;
         col += mix(uSunColor, vec3(1.0, 0.90, 0.72), 0.4) * pow(sd, 90.0) * 1.3;
+        float haze = smoothstep(0.18, -0.02, e) * (0.22 + 0.18 * sd);
+        col = mix(col, mix(uFogColor, uHorizon, 0.45), haze);
 
         if (e > 0.004 && uSkyClouds > 0.5) {
           vec2 p = dir.xz / (e + 0.16) * 0.92 + vec2(uTime * 0.007, uTime * 0.0028) * uWind;
@@ -228,5 +230,86 @@ export function createSky(scene) {
     skyMaterial.uniforms.uSkyClouds.value = on ? 1 : 0;
   }
 
-  return { group, update, setClouds, setDetail, skyMaterial, stars };
+  /* Distant island silhouettes sit on the horizon so flight has depth. They
+   * follow the camera in XZ and stay fogged, never competing with the near field. */
+  const islandCount = 8;
+  const islandMeshes = [];
+  const islandRandom = mulberry32(7719);
+  const islandMaterial = new THREE.ShaderMaterial({
+    uniforms: {
+      uFogColor: shared.uFogColor,
+      uFogDensity: shared.uFogDensity,
+      uHorizon: shared.uHorizon,
+      uSunDir: shared.uSunDir,
+      uSunColor: shared.uSunColor,
+      uAmbientColor: shared.uAmbientColor,
+      uAmbient: shared.uAmbient
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vView;
+      varying vec3 vNormal;
+      void main() {
+        vec4 world = modelMatrix * vec4(position, 1.0);
+        vView = world.xyz - cameraPosition;
+        vNormal = normalize(mat3(modelMatrix) * normal);
+        gl_Position = projectionMatrix * viewMatrix * world;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      precision highp float;
+      varying vec3 vView;
+      varying vec3 vNormal;
+      uniform vec3 uFogColor, uHorizon, uSunDir, uSunColor, uAmbientColor;
+      uniform float uFogDensity, uAmbient;
+      ${FOG_GLSL}
+      void main() {
+        float dist = length(vView);
+        vec3 n = normalize(vNormal);
+        float diff = max(dot(n, uSunDir), 0.0);
+        vec3 land = mix(uHorizon, uAmbientColor, 0.35) * (uAmbient * 0.42 + diff * 0.28);
+        float fog = clamp(skyfieldFog(dist * 0.42) + 0.28, 0.0, 1.0);
+        gl_FragColor = vec4(mix(land, uFogColor, fog), 1.0);
+      }
+    `,
+    fog: false
+  });
+  for (let i = 0; i < islandCount; i++) {
+    const angle = (i / islandCount) * Math.PI * 2 + islandRandom() * 0.4;
+    const radius = 980 + islandRandom() * 420;
+    const width = 90 + islandRandom() * 140;
+    const height = 28 + islandRandom() * 46;
+    const geo = new THREE.ConeGeometry(width * 0.5, height, 7, 1);
+    geo.translate(0, height * 0.28, 0);
+    const mesh = new THREE.Mesh(geo, islandMaterial);
+    mesh.frustumCulled = false;
+    mesh.renderOrder = -40;
+    mesh.userData.angle = angle;
+    mesh.userData.radius = radius;
+    mesh.userData.baseY = 8 + islandRandom() * 18;
+    group.add(mesh);
+    islandMeshes.push(mesh);
+  }
+
+  function setIslands(qualityKey) {
+    const want = qualityKey === 'minimal' ? 0 : qualityKey === 'low' ? 4 : qualityKey === 'high' ? 8 : 6;
+    for (let i = 0; i < islandMeshes.length; i++) islandMeshes[i].visible = i < want;
+  }
+  setIslands('medium');
+
+  const _prevUpdate = update;
+  function updateWithIslands(camera) {
+    _prevUpdate(camera);
+    const cx = camera.position.x;
+    const cz = camera.position.z;
+    for (const mesh of islandMeshes) {
+      if (!mesh.visible) continue;
+      mesh.position.set(
+        cx + Math.cos(mesh.userData.angle) * mesh.userData.radius,
+        mesh.userData.baseY,
+        cz + Math.sin(mesh.userData.angle) * mesh.userData.radius
+      );
+    }
+  }
+
+  return { group, update: updateWithIslands, setClouds, setDetail, setIslands, skyMaterial, stars };
 }

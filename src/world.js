@@ -391,7 +391,7 @@ export class World {
     const meshes = [];
     const bladeGeometry = buildGrassTile(this.terrain, job.tx, job.tz, job.count);
     const blades = bladeGeometry.instanceCount;
-    const bladeTris = blades * (bladeGeometry.index ? bladeGeometry.index.count / 3 : 5);
+    const bladeTris = blades * (bladeGeometry.index ? bladeGeometry.index.count / 3 : 8);
     const bladeMesh = new THREE.Mesh(bladeGeometry, this.grassMaterials.grass);
     bladeMesh.frustumCulled = true;
     bladeMesh.matrixAutoUpdate = false;
