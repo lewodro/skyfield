@@ -6,3 +6,9 @@ __pycache__/
 *.pyc
 test/artifacts/
 artifacts/
+
+# Local-only working files (never commit)
+/AGENTS.md
+/docs/X-BRIEF.md
+/docs/social/
+/local/
